@@ -1,0 +1,157 @@
+package dev.nymph.auto.engine
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Build
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.view.Display
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.Executor
+
+/**
+ * 无障碍服务桥接：手势注入的承载体 + 截图 + 节点树 + 全局动作。
+ *
+ * 设计要点：
+ * - instance 静态持有仅用于跨组件（RunnerService）发现服务，**执行前必须重新校验**，
+ *   防止服务解绑重连后 GestureEngine 持有失效实例（PureClick 的已知缺口 R4）。
+ * - takeScreenshot 仅 API 30+；更低版本明确返回 null 由上层降级。
+ */
+class AutoClickService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        serviceInfo = serviceInfo?.apply {
+            flags = flags or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+    }
+
+    override fun onUnbind(intent: Intent): Boolean {
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) { /* 由 NodeFinder 主动查询 */ }
+
+    override fun onInterrupt() { /* 无语音反馈，无需处理 */ }
+
+    /** 无障碍截图（API 30+）。最多重试 1 次，3s 超时。 */
+    suspend fun screenshotBitmap(): Bitmap? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        var attempt = 0
+        while (attempt < 2) {
+            val done = CompletableDeferred<Bitmap?>()
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    Executor { it.run() },
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            try {
+                                val hardware = result.hardwareBuffer
+                                val wrapped = Bitmap.wrapHardwareBuffer(hardware, result.colorSpace)
+                                val software = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                                runCatching { wrapped?.recycle() }
+                                hardware.close()
+                                done.complete(software)
+                            } catch (e: Exception) {
+                                done.complete(null)
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            done.complete(null)
+                        }
+                    },
+                )
+            } catch (e: Exception) {
+                return null
+            }
+            val bmp = withTimeoutOrNull(3000L) { done.await() }
+            if (bmp != null) return bmp
+            attempt++
+            if (attempt < 2) delay(400L)
+        }
+        return null
+    }
+
+    /** 全局动作：返回/主页/任务/通知/锁屏等。 */
+    fun global(action: Int): Boolean = performGlobalAction(action)
+
+    /** 当前前台窗口根节点。 */
+    fun rootInActiveWindow(): AccessibilityNodeInfo? =
+        runCatching { rootInActiveWindow }.getOrNull()
+
+    /** 屏幕真实尺寸与旋转。 */
+    fun frame(): Frame? {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return null
+        val dm = DisplayMetrics()
+        return try {
+            @Suppress("DEPRECATION")
+            val display: Display? = if (Build.VERSION.SDK_INT >= 30) {
+                runCatching { display }.getOrNull()
+            } else {
+                @Suppress("DEPRECATION") wm.defaultDisplay
+            }
+            display ?: return null
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(dm)
+            Frame(dm.widthPixels, dm.heightPixels, display.rotation)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    companion object {
+        @Volatile
+        var instance: AutoClickService? = null
+            private set
+
+        @Volatile
+        private var serviceInfo: AccessibilityServiceInfo? = null
+
+        /** 当前引擎实例是否有效（服务已连接）。 */
+        fun live(): AutoClickService? = instance
+
+        fun isEnabled(context: Context): Boolean {
+            if (instance != null) return true
+            return try {
+                val expected = ComponentName(context, AutoClickService::class.java).flattenToString()
+                val raw = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                ) ?: return false
+                raw.split(':').any { it.equals(expected, ignoreCase = true) }
+            } catch (e: Exception) {
+                false
+            }
+        }
+    }
+}
+
+/** 屏幕帧信息。 */
+data class Frame(val width: Int, val height: Int, val rotation: Int)
+
+/** 节点 bounds → 中心点工具。 */
+fun AccessibilityNodeInfo.centerInScreen(): Pair<Int, Int> {
+    val r = Rect().also { getBoundsInScreen(it) }
+    return (r.left + r.right) / 2 to (r.top + r.bottom) / 2
+}

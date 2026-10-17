@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pureclick.app/schema/autoclicker-line.schema.json",
+  "title": "自动点击器 JSONL 行格式契约",
+  "description": "JSON Lines：每行一个独立 JSON 对象。无 type 字段为元数据行（首行），有 type 字段为动作节点。imageData.data 为不透明 Base64 字符串，测试/文档场景用 __BASE64__ 占位，解码由业务层负责。delayUnit：0=毫秒，1=秒，2=分钟。",
+  "oneOf": [
+    { "$ref": "#/$defs/metadataLine" },
+    { "$ref": "#/$defs/actionNode" }
+  ],
+  "$defs": {
+    "delayUnit": { "type": "integer", "enum": [0, 1, 2] },
+    "limitArea": { "type": "string", "pattern": "^\\S+\\s+\\S+\\s+\\S+\\s+\\S+$" },
+    "coordValue": { "type": ["number", "string"] },
+    "metadataLine": {
+      "type": "object",
+      "description": "元数据行：无 type 字段的任意对象",
+      "not": { "required": ["type"] },
+      "properties": {
+        "repeatCount": { "type": "integer" },
+        "pauseOnFail": { "type": "boolean" },
+        "count": { "type": "integer" },
+        "minVerCode": { "type": "integer" },
+        "minVerName": { "type": "string" },
+        "screenWidth": { "type": "integer" },
+        "screenHeight": { "type": "integer" },
+        "screenDpi": { "type": "number" },
+        "lastSaveScreenWidth": { "type": "integer" },
+        "lastSaveScreenHeight": { "type": "integer" },
+        "lastSaveScreenDpi": { "type": "number" },
+        "savedVerCode": { "type": "integer" },
+        "savedVerName": { "type": "string" },
+        "description": { "type": "string" },
+        "delay": { "type": ["number", "string"] },
+        "delayUnit": { "$ref": "#/$defs/delayUnit" },
+        "globalCallbacks": { "type": "object" }
+      }
+    },
+    "actionNode": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["点击", "点击图片", "长按", "滑动", "运行多个动作", "控制执行", "textFount", "colorFound", "conditionSet", "timeAfter"] },
+        "delay": { "type": ["number", "string"] },
+        "delayUnit": { "$ref": "#/$defs/delayUnit" },
+        "duration": { "type": "number" },
+        "repeatCount": { "type": "integer" },
+        "repeatDelayValue": { "type": ["number", "string"] },
+        "repeatDelayUnit": { "$ref": "#/$defs/delayUnit" },
+        "fastRepeatMode": { "type": "boolean" },
+        "highSpeedTap": { "type": "boolean" },
+        "desc": { "type": "string" },
+        "disabled": { "type": "boolean" },
+        "condition": { "$ref": "#/$defs/conditionNode" },
+        "scriptCallbacks": { "$ref": "#/$defs/scriptCallbacks" },
+        "posData": { "$ref": "#/$defs/posData" },
+        "endPosData": { "$ref": "#/$defs/posData" },
+        "posData2": { "$ref": "#/$defs/posData" },
+        "scriptSet": { "type": "array", "items": { "$ref": "#/$defs/actionNode" } },
+        "runMode": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "运行多个动作" } }, "required": ["type"] },
+          "then": { "required": ["scriptSet"] }
+        },
+        {
+          "if": { "properties": { "type": { "enum": ["点击", "点击图片", "长按", "滑动"] } }, "required": ["type"] },
+          "then": { "required": ["posData"] }
+        }
+      ]
+    },
+    "conditionNode": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["image", "textFount", "conditionSet", "colorFound", "timeAfter"] },
+        "checkBeforeDelay": { "type": "boolean" },
+        "image": { "$ref": "#/$defs/imageObj" },
+        "text": { "$ref": "#/$defs/textObj" },
+        "conditions": { "type": "array", "items": { "$ref": "#/$defs/conditionNode" } },
+        "matchMode": { "type": "string", "enum": ["and", "or", "count"] },
+        "matchCount": { "type": "integer" },
+        "checkInMultiThreads": { "type": "boolean" },
+        "colorData": { "$ref": "#/$defs/colorObj" },
+        "timeValue": { "type": ["number", "string"] },
+        "desc": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "image" } }, "required": ["type"] },
+          "then": { "required": ["image"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "conditionSet" } }, "required": ["type"] },
+          "then": { "required": ["conditions"] }
+        }
+      ]
+    },
+    "imageObj": {
+      "type": "object",
+      "required": ["imageData"],
+      "properties": {
+        "type": { "type": "string" },
+        "imageData": {
+          "type": "object",
+          "required": ["data"],
+          "properties": {
+            "data": { "type": "string", "pattern": "^(__BASE64__|[A-Za-z0-9+/=\\r\\n]+)$" },
+            "imageWidth": { "type": "integer" },
+            "imageHeight": { "type": "integer" },
+            "imageLeft": { "type": "integer" },
+            "imageTop": { "type": "integer" },
+            "screenWidth": { "type": "integer" },
+            "screenHeight": { "type": "integer" },
+            "screenDpi": { "type": "number" }
+          }
+        },
+        "limitArea": { "$ref": "#/$defs/limitArea" },
+        "searchMode": { "type": "string" },
+        "minSimilarPercent": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "quickSearch": { "type": "boolean" },
+        "codeVersion": { "type": "string" },
+        "imageScaleType": { "type": "string" },
+        "imageFilter": { "type": "object" }
+      }
+    },
+    "textObj": {
+      "type": "object",
+      "required": ["text"],
+      "properties": {
+        "type": { "type": "string" },
+        "text": { "type": "string" },
+        "limitArea": { "$ref": "#/$defs/limitArea" },
+        "ocrMode": { "type": "string" },
+        "filter": { "type": "object" }
+      }
+    },
+    "colorObj": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string" },
+        "x": { "$ref": "#/$defs/coordValue" },
+        "y": { "$ref": "#/$defs/coordValue" },
+        "color": { "type": "string" },
+        "limitArea": { "$ref": "#/$defs/limitArea" },
+        "limitPosX": { "$ref": "#/$defs/coordValue" },
+        "limitPosY": { "$ref": "#/$defs/coordValue" },
+        "similarPercent": { "type": "number" }
+      }
+    },
+    "scriptCallbacks": {
+      "type": "object",
+      "description": "回调键为动态集合，已知键见 properties，值均为 控制执行 对象或 null",
+      "properties": {
+        "beforeCondition": { "$ref": "#/$defs/controlExec" },
+        "afterConditionSuc": { "$ref": "#/$defs/controlExec" },
+        "afterConditionFail": { "$ref": "#/$defs/controlExec" },
+        "afterExecFinish": { "$ref": "#/$defs/controlExec" },
+        "afterExecSuc": { "$ref": "#/$defs/controlExec" }
+      }
+    },
+    "controlExec": {
+      "type": ["object", "null"],
+      "properties": {
+        "type": { "type": "string" },
+        "delay": { "type": ["number", "string"] },
+        "delayUnit": { "$ref": "#/$defs/delayUnit" },
+        "controlRunType": { "type": "string" },
+        "jumpToPosition": { "type": "string" },
+        "ContinueParentExecute": { "type": "boolean" },
+        "__vars": { "type": "object" }
+      }
+    },
+    "posData": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["location", "image"] },
+        "x": { "$ref": "#/$defs/coordValue" },
+        "y": { "$ref": "#/$defs/coordValue" },
+        "imageData": { "$ref": "#/$defs/imageObj" }
+      }
+    }
+  }
+}

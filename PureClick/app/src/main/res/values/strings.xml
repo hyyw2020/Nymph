@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">纯点点击器</string>
+    <string name="accessibility_desc">纯点点击器通过无障碍 dispatchGesture 接口，把你在本机配置好的点击、长按、滑动等手势直接注入屏幕，用于辅助重复操作。本服务不读取屏幕内容、不上传任何数据、完全离线运行。</string>
+
+    <string-array name="gesture_types">
+        <item>单击</item>
+        <item>双击</item>
+        <item>三连击</item>
+        <item>长按</item>
+    </string-array>
+
+    <string name="hint_text">· 首次使用需手动开启「无障碍服务」；Android 13 及以上侧载后若开关被拦，请到 系统设置 → 应用 → 纯点点击器 → 允许「受限设置」后再开启。\n· 无法作用于支付、锁屏、权限弹窗等系统安全窗口；Android 12 起目标应用可识别注入来源。\n· 完全离线：无网络权限、无广告、无统计、无账号，所有功能本地解锁；脚本仅保存在本机。\n· 停止会在当前手势完成后生效（已提交的手势无法中途撤销）。\n· 本工具仅用于辅助本人合法的重复操作，请勿用于抢单、刷量、游戏外挂或任何违规用途。</string>
+</resources>

@@ -1,0 +1,344 @@
+package dev.nymph.auto.service
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.IBinder
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import dev.nymph.auto.NymphApp
+import dev.nymph.auto.R
+import dev.nymph.auto.core.importer.ScriptCodec
+import dev.nymph.auto.core.model.Script
+import dev.nymph.auto.engine.AccessibilityScreenshotSource
+import dev.nymph.auto.engine.AutoClickService
+import dev.nymph.auto.engine.GestureEngine
+import dev.nymph.auto.engine.NodeFinder
+import dev.nymph.auto.engine.ScreenSource
+import dev.nymph.auto.engine.VisionPipeline
+import dev.nymph.auto.runner.ScriptRunner
+import dev.nymph.auto.ui.FloatBall
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+/**
+ * 运行编排服务：状态机 + 悬浮球 + 通知栏控制。
+ *
+ * 录屏兼容性：全程无 MediaProjection；前台通知与悬浮窗均不与录屏会话交互。
+ */
+class RunnerService : Service() {
+
+    enum class State { IDLE, RUNNING, PAUSED }
+
+    companion object {
+        const val ACTION_START = "dev.nymph.auto.action.START"
+        const val ACTION_TOGGLE = "dev.nymph.auto.action.TOGGLE"
+        const val ACTION_STOP = "dev.nymph.auto.action.STOP"
+        const val EXTRA_SCRIPT_JSON = "script_json"
+        const val PREFS = "nymphauto"
+
+        fun start(context: Context, scriptJson: String) {
+            val intent = Intent(context, RunnerService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_SCRIPT_JSON, scriptJson)
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var script: Script? = null
+    private var runner: ScriptRunner? = null
+    private var runnerJob: Job? = null
+    private var state = State.IDLE
+    private lateinit var wm: WindowManager
+    private var ball: FloatBall? = null
+    private var ballParams: WindowManager.LayoutParams? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                val parsed = intent.getStringExtra(EXTRA_SCRIPT_JSON)?.let { ScriptCodec.decode(it) }
+                if (parsed == null) {
+                    toast("脚本解析失败")
+                    stopAll()
+                    return START_NOT_STICKY
+                }
+                script = parsed
+                showBall()
+                toast("已就绪：${parsed.name}，点悬浮球开始")
+            }
+            ACTION_TOGGLE -> toggle()
+            ACTION_STOP -> {
+                stopAll()
+                return START_NOT_STICKY
+            }
+        }
+        refreshForeground()
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun toggle() {
+        val s = script ?: run { toast("没有可执行的脚本"); return }
+        when (state) {
+            State.IDLE -> {
+                val svc = AutoClickService.live()
+                if (svc == null) {
+                    toast("无障碍服务未开启，请先到系统设置开启")
+                    return
+                }
+                val gesture = GestureEngine()
+                val screenSource: ScreenSource = AccessibilityScreenshotSource(svc)
+                val vision = VisionPipeline(screenSource, NodeFinder())
+                val js = dev.nymph.auto.runner.InMemoryEngine() // 接入 QuickJS 后替换为 QuickJsEngine
+                val r = ScriptRunner(gesture, vision, NodeFinder(), js) { msg -> /* 日志 */ }
+                r.onAbnormal = { msg -> toast(msg) }
+                runner = r
+                state = State.RUNNING
+                runnerJob = scope.launch {
+                    val ok = try {
+                        r.run(s)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: ScriptRunner.StopScript) {
+                        false
+                    } catch (e: Exception) {
+                        toast("执行异常：${e.message}")
+                        false
+                    }
+                    runner = null
+                    runnerJob = null
+                    state = State.IDLE
+                    if (ok) toast("脚本执行完毕")
+                    updateBall()
+                    refreshForeground()
+                }
+            }
+            State.RUNNING -> {
+                runner?.paused?.value = true
+                state = State.PAUSED
+            }
+            State.PAUSED -> {
+                runner?.paused?.value = false
+                state = State.RUNNING
+            }
+        }
+        vibrate(30L)
+        updateBall()
+        refreshForeground()
+    }
+
+    // ------------------------------------------------------------ 前台通知
+
+    private fun refreshForeground() {
+        val open = PendingIntent.getActivity(
+            this, 1,
+            Intent(this, dev.nymph.auto.ui.MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val toggle = PendingIntent.getService(
+            this, 2,
+            Intent(this, RunnerService::class.java).setAction(ACTION_TOGGLE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stop = PendingIntent.getService(
+            this, 3,
+            Intent(this, RunnerService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val s = script
+        val text = when {
+            state == State.RUNNING -> "执行中：${s?.name ?: ""}"
+            state == State.PAUSED -> "已暂停：${s?.name ?: ""}"
+            s != null -> "已就绪：${s.name} · 点悬浮球开始"
+            else -> "NymphAuto"
+        }
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, NymphApp.CHANNEL_STATUS)
+        } else {
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        }
+        val n = builder
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("NymphAuto")
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, if (state == State.RUNNING) "暂停" else "继续", toggle).build())
+            .addAction(Notification.Action.Builder(null, "停止", stop).build())
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(1, n)
+        }
+    }
+
+    // ------------------------------------------------------------ 悬浮球
+
+    private fun showBall() {
+        if (ball != null) return
+        if (!Settings.canDrawOverlays(this)) {
+            toast("缺少悬浮窗权限")
+            return
+        }
+        val v = FloatBall(this)
+        val p = WindowManager.LayoutParams().apply {
+            type = overlayType()
+            format = PixelFormat.TRANSLUCENT
+            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            width = dp(52)
+            height = dp(52)
+            gravity = Gravity.TOP or Gravity.START
+            x = (resources.displayMetrics.widthPixels - dp(72)).coerceAtLeast(0)
+            y = resources.displayMetrics.heightPixels / 3
+        }
+        attachBallTouch(v, p)
+        runCatching { wm.addView(v, p) }.onFailure { toast("悬浮窗创建失败"); return }
+        ball = v
+        ballParams = p
+        updateBall()
+    }
+
+    private fun attachBallTouch(v: FloatBall, p: WindowManager.LayoutParams) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var offX = 0f
+        var offY = 0f
+        var moved = false
+        var longPressed = false
+        val longPressRunnable = Runnable {
+            longPressed = true
+            vibrate(60L)
+            toast("已停止")
+            stopAll()
+        }
+        v.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = e.rawX
+                    downRawY = e.rawY
+                    offX = p.x - e.rawX
+                    offY = p.y - e.rawY
+                    moved = false
+                    longPressed = false
+                    v.postDelayed(longPressRunnable, 700L)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (abs(e.rawX - downRawX) > dp(8) || abs(e.rawY - downRawY) > dp(8)) {
+                        moved = true
+                        v.removeCallbacks(longPressRunnable)
+                        p.x = (e.rawX + offX).toInt()
+                        p.y = (e.rawY + offY).toInt()
+                        runCatching { wm.updateViewLayout(v, p) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.removeCallbacks(longPressRunnable)
+                    if (!moved && !longPressed) toggle()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.removeCallbacks(longPressRunnable)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun updateBall() {
+        ball?.setState(state)
+    }
+
+    private fun stopAll() {
+        runnerJob?.cancel()
+        runnerJob = null
+        runner = null
+        state = State.IDLE
+        ball?.let { v ->
+            runCatching { wm.removeView(v) }
+            ball = null
+            ballParams = null
+        }
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    /**
+     * 停止前台服务的兼容写法：API 33+ 用 remove 语义，旧版用 boolean 重载
+     * （避免 stopForeground(int) 在旧系统上 NoSuchMethodError）。
+     */
+    private fun stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+    }
+
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= 26) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    @Suppress("DEPRECATION")
+    private fun vibrate(ms: Long) {
+        runCatching {
+            val vb = if (Build.VERSION.SDK_INT >= 31) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            if (Build.VERSION.SDK_INT >= 26) {
+                vb.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                vb.vibrate(ms)
+            }
+        }
+    }
+
+    private fun toast(msg: String) {
+        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
