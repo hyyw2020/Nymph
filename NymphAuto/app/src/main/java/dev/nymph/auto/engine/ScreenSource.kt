@@ -3,6 +3,8 @@ package dev.nymph.auto.engine
 import android.graphics.Bitmap
 import android.os.Build
 import dev.nymph.auto.core.vision.ImageFinder
+import java.io.File
+import java.io.FileOutputStream
 
 /**
  * 屏幕图像源抽象 —— 「不与录屏抢权限」的核心。
@@ -110,15 +112,41 @@ class VisionPipeline(
         refDpi: Double,
         curDensity: Double,
     ): ImageFinder.Hit? {
-        val screen = screenSource.grab()?.toCoreImage() ?: return null
-        val template = ImageOps.decodeBase64(templateB64) ?: return null
-        val hit = ImageFinder.find(
-            screen, template,
-            region.leftPct, region.topPct, region.rightPct, region.bottomPct,
-            minSimilar, refDpi, curDensity,
-        )
-        screenSource.recycle(screen)
-        return hit
+        val bmp = screenSource.grab() ?: return null
+        return try {
+            val screen = bmp.toCoreImage()
+            val template = ImageOps.decodeBase64(templateB64) ?: return null
+            ImageFinder.find(
+                screen, template,
+                region.leftPct, region.topPct, region.rightPct, region.bottomPct,
+                minSimilar, refDpi, curDensity,
+            )
+        } finally {
+            runCatching { bmp.recycle() } // 每帧约 12MB，用完立即回收
+        }
+    }
+
+    /**
+     * 失败现场存证：把当前屏幕帧 dump 到 [dir]（PNG）。
+     * 目录内只保留最近 [KEEP] 张，防止写满存储。返回文件绝对路径或 null。
+     */
+    suspend fun dumpFrame(dir: File, tag: String): String? {
+        val bmp = runCatching { screenSource.grab() }.getOrNull() ?: return null
+        try {
+            runCatching { dir.mkdirs() }
+            val olds = dir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
+            if (olds.size >= KEEP) olds.take(olds.size - KEEP + 1).forEach { runCatching { it.delete() } }
+            val safe = tag.replace(Regex("[^\\w一-龥（）()\\[\\]_-]"), "_").take(48)
+            val f = File(dir, "miss_${safe}_${System.currentTimeMillis()}.png")
+            FileOutputStream(f).use { out ->
+                if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+            }
+            return f.absolutePath
+        } catch (e: Exception) {
+            return null
+        } finally {
+            runCatching { bmp.recycle() }
+        }
     }
 
     /** 存在性判断（条件用）。 */
@@ -143,8 +171,10 @@ class VisionPipeline(
         similarity: Int,
         region: dev.nymph.auto.core.model.Region,
     ): Pair<Int, Int>? {
-        val screen = screenSource.grab()?.toCoreImage() ?: return null
-        val target = color.toInt()
+        val bmp = screenSource.grab() ?: return null
+        return try {
+            val screen = bmp.toCoreImage()
+            val target = color.toInt()
         val tr = (target shr 16) and 0xFF
         val tg = (target shr 8) and 0xFF
         val tb = target and 0xFF
@@ -153,18 +183,26 @@ class VisionPipeline(
         val y0 = (region.topPct / 100.0 * screen.height).toInt().coerceIn(0, screen.height - 1)
         val x1 = (region.rightPct / 100.0 * screen.width).toInt().coerceIn(x0 + 1, screen.width)
         val y1 = (region.bottomPct / 100.0 * screen.height).toInt().coerceIn(y0 + 1, screen.height)
-        for (y in y0 until y1) {
-            for (x in x0 until x1) {
-                val c = screen.argb[y * screen.width + x]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-                if (Math.abs(r - tr) <= tol && Math.abs(g - tg) <= tol && Math.abs(b - tb) <= tol) {
-                    return x to y
+            for (y in y0 until y1) {
+                for (x in x0 until x1) {
+                    val c = screen.argb[y * screen.width + x]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    if (Math.abs(r - tr) <= tol && Math.abs(g - tg) <= tol && Math.abs(b - tb) <= tol) {
+                        return x to y
+                    }
                 }
             }
+            null
+        } finally {
+            runCatching { bmp.recycle() }
         }
-        return null
+    }
+
+    companion object {
+        /** 失败现场截图保留张数（按时间滚动）。 */
+        private const val KEEP = 5
     }
 }
 

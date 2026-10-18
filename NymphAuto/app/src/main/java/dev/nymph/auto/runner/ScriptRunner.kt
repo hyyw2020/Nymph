@@ -9,6 +9,7 @@ import dev.nymph.auto.core.model.Condition
 import dev.nymph.auto.core.model.ListOrder
 import dev.nymph.auto.core.model.Region
 import dev.nymph.auto.core.model.Script
+import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.engine.AutoClickService
 import dev.nymph.auto.engine.Frame
 import dev.nymph.auto.engine.GestureEngine
@@ -20,6 +21,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlin.random.Random
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.abs
 
 /**
  * 脚本执行器：动作 / 条件 / 监听 / 变量 / 跳转 / 子脚本 的统一编排。
@@ -30,6 +34,11 @@ import kotlin.random.Random
  *  - 监听动作 10 个时机
  *  - 重复次数 0 = 无限；乱序/同时模式
  *  - goto 按 label 跳转；子脚本深度 ≤ 8
+ *
+ * 失败恢复（不"失去目标就罢工"）：
+ *  - 点击类动作未命中时在 retryWindowMs 内轮询重试（默认 2s / 300ms 间隔）
+ *  - 图片类重试耗尽时 dump 当前屏幕帧到 debugDumpDir 供事后排查
+ *  - 命中统计 + 组级/整轮执行总结，替换无信息的"执行完毕"
  */
 class ScriptRunner(
     private val gesture: GestureEngine,
@@ -41,11 +50,23 @@ class ScriptRunner(
     val paused = MutableStateFlow(false)
     var onAbnormal: ((String) -> Unit)? = null
 
+    /** 点击类动作未命中时的轮询重试窗口（毫秒）；0 = 不重试（保持旧秒跳行为）。 */
+    var retryWindowMs: Long = 2000
+    var retryIntervalMs: Long = 300
+
+    /** 失败截图 dump 目录（null = 不存证）。 */
+    var debugDumpDir: File? = null
+
+    /** 子脚本加载回调（app 层装配，避免 core/runner 直接依赖存储）。 */
+    var subScriptLoader: (suspend (file: String, args: String) -> Unit)? = null
+
     private val vars = VariableStore(js)
     private val evaluator = ConditionEvaluator(js)
     private val runCounts = mutableMapOf<String, Int>()
     private var frame: Frame? = null
     private var depth = 0
+    private val stats = RunStats()
+    private var scriptStartAt = 0L
 
     suspend fun run(script: Script): Boolean {
         frame = AutoClickService.live()?.frame()
@@ -53,6 +74,7 @@ class ScriptRunner(
             onAbnormal?.invoke("无法获取屏幕尺寸（无障碍服务未连接或显示信息不可用）")
             return false
         }
+        warnIfOrientationMismatch(script)
         scriptRefW = script.refWidth
         scriptRefH = script.refHeight
         script.variables.forEach { v ->
@@ -63,6 +85,8 @@ class ScriptRunner(
             onAbnormal?.invoke("脚本为空，已中止")
             return false
         }
+        stats.reset()
+        scriptStartAt = android.os.SystemClock.elapsedRealtime()
         onLog("开始执行，共 ${actions.size} 组动作${if (script.repeatCount > 1) "，重复 ${script.repeatCount} 轮" else ""}")
         val labelIndex = actions.withIndex()
             .filter { it.value.label.isNotEmpty() }
@@ -83,6 +107,9 @@ class ScriptRunner(
                 }
                 if (pc >= actions.size) {
                     loops++
+                    if (script.repeatCount > 1) {
+                        onLog("第 $loops/${script.repeatCount} 轮完成：命中 ${stats.hit}、跳过 ${stats.skip}、失败 ${stats.miss + stats.fail}")
+                    }
                     if (script.repeatCount in 1..loops) return true
                     pc = 0
                     continue
@@ -97,6 +124,48 @@ class ScriptRunner(
         } catch (e: ScriptAbort) {
             // 致命错误（如屏幕尺寸不可用）：已由 onAbnormal 提示，中止并标记未完成
             return false
+        } finally {
+            if (script.repeatCount != 1 || pc > 0) {
+                onLog(roundSummary(loops + 1, script.repeatCount, final = true))
+            }
+        }
+    }
+
+    /** 屏幕方向/比例与脚本参考差异大时预警（模板大量匹配失败的常见根因）。 */
+    private fun warnIfOrientationMismatch(script: Script) {
+        val f = frame ?: return
+        if (script.refWidth <= 0 || script.refHeight <= 0) return
+        val refPortrait = script.refHeight > script.refWidth
+        val curPortrait = f.height > f.width
+        val desc = "当前屏幕 ${f.width}x${f.height}（${if (curPortrait) "竖屏" else "横屏"}）"
+        if (refPortrait != curPortrait) {
+            onLog("⚠ 警告：$desc 与脚本参考 ${script.refWidth}x${script.refHeight}（${if (refPortrait) "竖屏" else "横屏"}）方向相反，图片模板匹配大概率失败")
+            RunLog.w("Script", "屏幕方向与脚本参考相反：$desc vs ${script.refWidth}x${script.refHeight}")
+            return
+        }
+        val refRatio = script.refWidth.toDouble() / script.refHeight
+        val curRatio = f.width.toDouble() / f.height
+        if (abs(refRatio - curRatio) / refRatio > 0.25) {
+            onLog("⚠ 警告：$desc 与脚本参考 ${script.refWidth}x${script.refHeight} 宽高比差异较大（${"%.2f".format(refRatio)} vs ${"%.2f".format(curRatio)}），图片模板匹配可能失败")
+        }
+    }
+
+    private fun roundSummary(round: Int, total: Int, final: Boolean = false): String {
+        val secs = (android.os.SystemClock.elapsedRealtime() - scriptStartAt) / 1000.0
+        val head = "执行总结"
+        val tail = if (total > 1) "（共 $total 轮）" else ""
+        return "$head$tail：命中 ${stats.hit}、跳过 ${stats.skip}、失败 ${stats.miss + stats.fail}，耗时 ${"%.1f".format(secs)}s"
+    }
+
+    /** 运行统计（命中/跳过/失败口径，供执行总结）。 */
+    private class RunStats {
+        var hit = 0
+        var miss = 0
+        var skip = 0
+        var fail = 0
+        var executed = 0
+        fun reset() {
+            hit = 0; miss = 0; skip = 0; fail = 0; executed = 0
         }
     }
 
@@ -106,6 +175,7 @@ class ScriptRunner(
         val desc = action.desc.takeIf { it.isNotEmpty() }?.let { "（$it）" } ?: ""
         val prefix = if (inListener) "[监听] " else ""
         if (action.disabled) {
+            stats.skip++
             onLog("${prefix}跳过 ${action.type}$desc（已禁用）")
             return
         }
@@ -120,10 +190,12 @@ class ScriptRunner(
         } ?: true
 
         if (condOk) {
+            stats.executed++
             repeatActionBody(action, script)
             runCounts[action.desc] = (runCounts[action.desc] ?: 0) + 1
             runListeners(action.listeners.onActionOk)
         } else {
+            stats.skip++
             onLog("${prefix}条件不满足，跳过 ${action.type}$desc")
             if (action.conditionFailWaitMs > 0) delay(action.conditionFailWaitMs)
             runListeners(action.listeners.onActionFail)
@@ -162,9 +234,16 @@ class ScriptRunner(
             ListOrder.SEQUENTIAL -> effective
         }
         onLog("展开 ${ordered.size} 个子动作${if (action.order != ListOrder.SEQUENTIAL) "（${action.order}）" else ""}")
+        val beforeHit = stats.hit; val beforeMiss = stats.miss; val beforeSkip = stats.skip
         runListeners(action.listeners.beforeList)
         ordered.forEach { child -> if (child.type != ActionType.GOTO) runAction(child, script) }
         runListeners(action.listeners.afterList)
+        val gHit = stats.hit - beforeHit; val gMiss = stats.miss - beforeMiss; val gSkip = stats.skip - beforeSkip
+        if (gHit == 0 && gMiss == 0) {
+            onLog("本组 ${ordered.size} 个子动作全部跳过（无任何命中）")
+        } else {
+            onLog("本组 ${ordered.size} 个子动作完成：命中 $gHit、跳过 $gSkip、失败 $gMiss")
+        }
     }
 
     private suspend fun runSubScript(action: Action) {
@@ -180,9 +259,6 @@ class ScriptRunner(
             depth--
         }
     }
-
-    /** 子脚本加载回调（app 层装配，避免 core/runner 直接依赖存储）。 */
-    var subScriptLoader: (suspend (file: String, args: String) -> Unit)? = null
 
     // ------------------------------------------------------------ 条件判断
 
@@ -269,25 +345,34 @@ class ScriptRunner(
                 if (planned == null) onAbnormal?.invoke("多指手势超出系统限制") else dispatch(planned)
             }
             ActionType.CLICK_IMAGE -> {
-                val hit = vision.findImage(action.imageData, action.region, action.imageSimilarity, 0.0, density().toDouble())
-                if (hit == null) onAbnormal?.invoke("未找到目标图片") else
+                val key = imageKey(action.imageData)
+                val hit = withRetry("目标图片「$key」", isImage = true) {
+                    vision.findImage(action.imageData, action.region, action.imageSimilarity, 0.0, density().toDouble())
+                }
+                if (hit == null) onAbnormal?.invoke("未找到目标图片（已重试至超时）：$key") else
                     dispatch(gesture.planTap(hit.cx + action.offsetX, hit.cy + action.offsetY, action.holdMs))
             }
             ActionType.CLICK_TEXT -> {
                 // 文字目标支持 /正则/ 字面量约定（与自动精灵一致）
                 val regex = action.text.startsWith("/") && action.text.endsWith("/") && action.text.length > 2
-                val hit = vision.findTextNode(action.text, regex)
-                    ?: run { onAbnormal?.invoke("未找到目标文字"); null }
-                if (hit != null) dispatch(gesture.planTap(hit.centerX + action.offsetX, hit.centerY + action.offsetY, action.holdMs))
+                val hit = withRetry("目标文字「${action.text}」", isImage = false) {
+                    vision.findTextNode(action.text, regex)
+                }
+                if (hit == null) onAbnormal?.invoke("未找到目标文字（已重试至超时）：${action.text}") else
+                    dispatch(gesture.planTap(hit.centerX + action.offsetX, hit.centerY + action.offsetY, action.holdMs))
             }
             ActionType.CLICK_COLOR -> {
-                val hit = vision.findColor(action.color, action.colorSimilarity, action.region)
-                if (hit == null) onAbnormal?.invoke("未找到目标颜色") else
+                val hit = withRetry("目标颜色 #%06X".format(action.color and 0xFFFFFF), isImage = true) {
+                    vision.findColor(action.color, action.colorSimilarity, action.region)
+                }
+                if (hit == null) onAbnormal?.invoke("未找到目标颜色（已重试至超时）") else
                     dispatch(gesture.planTap(hit.first + action.offsetX, hit.second + action.offsetY, action.holdMs))
             }
             ActionType.CLICK_NODE -> {
-                val hit = vision.findNode(action.nodeId, action.nodeClass, action.nodeText, action.nodeDepthMin, action.nodeDepthMax)
-                if (hit == null) onAbnormal?.invoke("未找到目标节点") else
+                val hit = withRetry("目标节点 ${nodeDesc(action)}", isImage = false) {
+                    vision.findNode(action.nodeId, action.nodeClass, action.nodeText, action.nodeDepthMin, action.nodeDepthMax)
+                }
+                if (hit == null) onAbnormal?.invoke("未找到目标节点（已重试至超时）：${nodeDesc(action)}") else
                     dispatch(gesture.planTap(hit.centerX + action.offsetX, hit.centerY + action.offsetY, action.holdMs))
             }
             ActionType.KEY -> KeyMapper.perform(action.keyName)
@@ -326,6 +411,58 @@ class ScriptRunner(
     }
 
     // ------------------------------------------------------------ 工具
+
+    /** 模板标识：base64 太长，取长度 + 短 hash 供日志定位。 */
+    private fun imageKey(b64: String): String =
+        if (b64.isEmpty()) "（无模板数据）"
+        else "${b64.length}B#${b64.hashCode().toUInt().toString(16).take(6)}"
+
+    private fun nodeDesc(a: Action): String =
+        listOf(
+            a.nodeText.takeIf { it.isNotEmpty() }?.let { "文本=$it" },
+            a.nodeId.takeIf { it.isNotEmpty() }?.let { "id=$it" },
+            a.nodeClass.takeIf { it.isNotEmpty() }?.let { "class=$it" },
+        ).filterNotNull().joinToString(" ").ifEmpty { "（无节点条件）" }
+
+    /**
+     * 点击类目标的轮询重试：首次未命中后在 retryWindowMs 内按 retryIntervalMs
+     * 间隔重试，而不是"失去目标就罢工"秒跳。耗尽才记未命中 + dump 失败截图。
+     */
+    private suspend fun <T> withRetry(target: String, isImage: Boolean, find: suspend () -> T?): T? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        var attempt = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            awaitIfPaused()
+            val r = find()
+            if (r != null) {
+                stats.hit++
+                if (attempt > 0) {
+                    val ms = android.os.SystemClock.elapsedRealtime() - t0
+                    onLog("$target 命中（第 ${attempt + 1} 次尝试，${ms}ms）")
+                }
+                return r
+            }
+            attempt++
+            val elapsed = android.os.SystemClock.elapsedRealtime() - t0
+            if (retryWindowMs <= 0 || elapsed >= retryWindowMs) {
+                stats.miss++
+                onLog("$target 未命中（${attempt} 次尝试 / ${elapsed}ms，窗口 ${retryWindowMs}ms）")
+                if (isImage) dumpMissFrame(target)
+                return null
+            }
+            delay(retryIntervalMs)
+        }
+    }
+
+    /** 图片类重试耗尽：dump 当前屏幕帧到 debugDumpDir（限最近 5 张），返回路径或 null。 */
+    private suspend fun dumpMissFrame(target: String): String? {
+        val dir = debugDumpDir ?: return null
+        val path = vision.dumpFrame(dir, target) ?: return null
+        onLog("已保存失败现场截图：$path")
+        RunLog.i("Script", "失败现场截图：$path")
+        return path
+    }
 
     private suspend fun dispatch(planned: GestureEngine.PlannedGesture) {
         if (!gesture.dispatch(planned)) onAbnormal?.invoke("手势执行失败，已中止")

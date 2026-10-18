@@ -157,6 +157,9 @@ class RunnerService : Service() {
                 val vision = VisionPipeline(screenSource, NodeFinder())
                 val js = dev.nymph.auto.runner.InMemoryEngine() // 接入 QuickJS 后替换为 QuickJsEngine
                 val r = ScriptRunner(gesture, vision, NodeFinder(), js) { msg -> RunLog.i("Script", msg) }
+                // 失败恢复：点击类未命中轮询重试 2s（而非秒跳）；失败现场截图存 filesDir/debug
+                r.retryWindowMs = 2000
+                r.debugDumpDir = File(filesDir, "debug")
                 r.onAbnormal = { msg ->
                     RunLog.e("Script", msg)
                     toast(msg)
