@@ -1,6 +1,7 @@
 package dev.nymph.auto.core.vision
 
 import kotlin.math.ceil
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -8,13 +9,19 @@ import kotlin.math.sqrt
  * NCC 归一化互相关模板匹配（从已验证实现移植）。
  *
  * - 积分图求窗口均值/方差（O(1)）+ NCC 相关系数，抗亮度变化
- * - 多尺度：ratio(按 dpi 比) / 1.0 / 0.75 / 1.25
- * - 自适应降采样：按计算量上限 cost<=1e8 逐级 ds*=2
+ * - 多尺度：ratio(按 dpi 比) 附近 0.75~1.25 六档
+ * - 自适应降采样：按计算量上限 cost<=1e8 逐级 ds*=2；
+ *   小模板（<64px）降采样上限收紧到 ds<=2 并放宽 cost 到 4e8，避免
+ *   "40px 按钮被降到 10px 导致有元素也匹配不上"
  * - 返回命中的中心坐标（供 findAndTap 使用；Boolean 版见 [exists]）
+ * - [bestScore] 诊断接口：返回全局最佳 NCC 分数（不套阈值），
+ *   用于"为什么匹配不上"的日志归因
  */
 object ImageFinder {
 
     data class Hit(val cx: Int, val cy: Int, val score: Double)
+
+    data class RegionPct(val left: Double = 0.0, val top: Double = 0.0, val right: Double = 100.0, val bottom: Double = 100.0)
 
     /** 找到即返回第一个命中点；找不到返回 null。 */
     fun find(
@@ -23,34 +30,66 @@ object ImageFinder {
         leftPct: Double, topPct: Double, rightPct: Double, bottomPct: Double,
         minSimilar: Int, refDpi: Double, curDensity: Double,
     ): Hit? {
-        val ratio = if (refDpi > 0.01) curDensity / refDpi else 1.0
-        val scales = linkedSetOf(ratio, 1.0, ratio * 0.75, ratio * 1.25)
-        for (s in scales) {
-            if (s < 0.05 || s > 8.0) continue
-            val hit = matchAtScale(screen, template, leftPct, topPct, rightPct, bottomPct, minSimilar, s)
-            if (hit != null) return hit
+        for (s in scalesOf(refDpi, curDensity)) {
+            val r = matchAtScale(screen, template, leftPct, topPct, rightPct, bottomPct, minSimilar, s, wantBest = false)
+                ?: continue
+            if (r.first != null) return r.first
         }
         return null
+    }
+
+    /**
+     * 诊断：各尺度下的全局最佳 NCC 分数（0~1，不套阈值）。
+     * 归因参考：<0.45 多半是界面没有该元素或方向/分辨率错配；
+     * 0.45~阈值 说明元素疑似在，但尺度/清晰度/相似度设置不佳。
+     */
+    fun bestScore(
+        screen: Image,
+        template: Image,
+        leftPct: Double, topPct: Double, rightPct: Double, bottomPct: Double,
+        refDpi: Double, curDensity: Double,
+    ): Double {
+        var best = 0.0
+        for (s in scalesOf(refDpi, curDensity)) {
+            val r = matchAtScale(screen, template, leftPct, topPct, rightPct, bottomPct, 100, s, wantBest = true)
+                ?: continue
+            if (r.second > best) best = r.second
+        }
+        return best
     }
 
     /** 只判断存在性（条件判断用，可提前退出）。 */
     fun exists(screen: Image, template: Image, region: RegionPct, minSimilar: Int): Boolean =
         find(screen, template, region.left, region.top, region.right, region.bottom, minSimilar, 0.0, 1.0) != null
 
-    data class RegionPct(val left: Double = 0.0, val top: Double = 0.0, val right: Double = 100.0, val bottom: Double = 100.0)
+    private fun scalesOf(refDpi: Double, curDensity: Double): List<Double> {
+        val ratio = if (refDpi > 0.01) curDensity / refDpi else 1.0
+        // ratio 附近细步进 + 固定档，覆盖制作端与运行端 DPI/分辨率差异
+        return linkedSetOf(ratio, ratio * 0.9, 1.0, ratio * 0.75, ratio * 1.1, ratio * 1.25).toList()
+    }
 
+    /** 返回 (命中点或 null, 该尺度最佳分数)；尺度不适用返回 null。 */
     private fun matchAtScale(
         screen: Image, template: Image,
         leftPct: Double, topPct: Double, rightPct: Double, bottomPct: Double,
-        minSimilar: Int, scale: Double,
-    ): Hit? {
+        minSimilar: Int, scale: Double, wantBest: Boolean,
+    ): Pair<Hit?, Double>? {
         val area = screen.width.toLong() * screen.height.toLong()
+        // 小模板保真：降采样上限随模板尺寸收紧，防止关键特征被抹掉
+        val minTplSide = minOf(template.width, template.height)
+        val dsCap = when {
+            minTplSide >= 256 -> 16
+            minTplSide >= 128 -> 8
+            minTplSide >= 64 -> 4
+            else -> 2
+        }
+        val costCap = if (dsCap <= 2) 400_000_000L else 100_000_000L
         var ds = when {
             area > 2_000_000L -> 4
             area > 400_000L -> 2
             else -> 1
-        }
-        while (ds <= 16) {
+        }.coerceAtMost(dsCap)
+        while (true) {
             val sw = screen.width / ds
             val sh = screen.height / ds
             val tw = (template.width * scale / ds).roundToInt()
@@ -58,20 +97,20 @@ object ImageFinder {
             if (tw < 4 || th < 4 || tw > sw || th > sh) return null
             val positions = ((sw - tw).toLong() * (sh - th).toLong()).coerceAtLeast(1L)
             val cost = positions * tw.toLong() * th.toLong()
-            if (cost <= 100_000_000L) {
-                return matchCore(screen, template, sw, sh, tw, th, leftPct, topPct, rightPct, bottomPct, minSimilar)
+            if (cost <= costCap) {
+                return matchCore(screen, template, sw, sh, tw, th, leftPct, topPct, rightPct, bottomPct, minSimilar, wantBest)
             }
-            ds *= 2
+            if (ds >= dsCap) return null
+            ds = min(ds * 2, dsCap)
         }
-        return null
     }
 
     private fun matchCore(
         screen: Image, template: Image,
         sw: Int, sh: Int, tw: Int, th: Int,
         leftPct: Double, topPct: Double, rightPct: Double, bottomPct: Double,
-        minSimilar: Int,
-    ): Hit? {
+        minSimilar: Int, wantBest: Boolean,
+    ): Pair<Hit?, Double> {
         val grayScreen = grayOf(scaleImage(screen, sw, sh))
         val grayTpl = grayOf(scaleImage(template, tw, th))
 
@@ -83,7 +122,7 @@ object ImageFinder {
         var sumSqT = 0.0
         for (v in t0) sumSqT += v * v
         val denomT = sqrt(sumSqT)
-        if (denomT < 1e-9) return null
+        if (denomT < 1e-9) return null to 0.0
 
         val iw = sw + 1
         val integral = DoubleArray(iw * (sh + 1))
@@ -113,11 +152,10 @@ object ImageFinder {
         ry1 = ry1.coerceIn(ry0 + 1, sh)
         val xEnd = rx1 - tw
         val yEnd = ry1 - th
-        if (xEnd < rx0 || yEnd < ry0) return null
+        if (xEnd < rx0 || yEnd < ry0) return null to 0.0
 
         val threshold = minSimilar.coerceIn(1, 100) / 100.0
-        var best: Hit? = null
-        var bestScore = -1.0
+        var bestScore = 0.0
         for (wy in ry0..yEnd) {
             for (wx in rx0..xEnd) {
                 val a = wy * iw
@@ -137,17 +175,16 @@ object ImageFinder {
                 }
                 val score = num / (denomW * denomT)
                 if (score > bestScore) bestScore = score
-                if (num >= threshold * denomW * denomT) {
-                    best = Hit(
+                if (!wantBest && num >= threshold * denomW * denomT) {
+                    return Hit(
                         cx = ((wx + tw / 2) * screen.width / sw),
                         cy = ((wy + th / 2) * screen.height / sh),
-                        score = num / (denomW * denomT),
-                    )
-                    return best
+                        score = score,
+                    ) to score
                 }
             }
         }
-        return best?.takeIf { it.score >= threshold }
+        return null to bestScore
     }
 
     /** 平台无关图像载体（Android 层用 Bitmap 适配，JVM 测试用纯数组）。 */

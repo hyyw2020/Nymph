@@ -196,7 +196,7 @@ class ScriptRunner(
             runListeners(action.listeners.onActionOk)
         } else {
             stats.skip++
-            onLog("${prefix}条件不满足，跳过 ${action.type}$desc")
+            onLog("${prefix}条件不满足（${condDesc(action.condition!!)}），跳过 ${action.type}$desc")
             if (action.conditionFailWaitMs > 0) delay(action.conditionFailWaitMs)
             runListeners(action.listeners.onActionFail)
         }
@@ -263,6 +263,19 @@ class ScriptRunner(
     // ------------------------------------------------------------ 条件判断
 
     private suspend fun evaluateCondition(cond: Condition): Boolean {
+        // 组合条件：递归原生求值子条件。
+        // （曾经让组合条件整体走纯表达式引擎，其原生兜底为 false，
+        //  导致含图片/文字/颜色子条件的 COMBINE 永远不可能满足——
+        //  "第一步就全部跳过"的重大嫌疑根因。）
+        if (cond.kind == dev.nymph.auto.core.model.ConditionKind.COMBINE) {
+            val results = cond.children.map { evaluateCondition(it) }
+            val ok = when (cond.combine) {
+                dev.nymph.auto.core.model.Combine.ALL -> results.all { it }
+                dev.nymph.auto.core.model.Combine.ANY -> results.any { it }
+                dev.nymph.auto.core.model.Combine.N -> results.count { it } >= cond.runCountLimit.coerceAtLeast(1)
+            }
+            return ok != cond.invert
+        }
         // 视觉/节点类条件先在原生侧求值，结果注入 vars 再走表达式（组合条件）
         val native = when (cond.kind) {
             dev.nymph.auto.core.model.ConditionKind.APPEAR_IMAGE ->
@@ -280,7 +293,22 @@ class ScriptRunner(
             else -> null
         }
         if (native != null) return native != cond.invert
-        return evaluator.eval(cond, vars.snapshot()) { 0 } != cond.invert
+        return evaluator.eval(cond, vars.snapshot()) { key -> runCounts[key] ?: 0 } != cond.invert
+    }
+
+    /** 条件类型的人话描述（失败日志用，直接告诉用户是哪类条件挂的）。 */
+    private fun condDesc(cond: Condition): String = when (cond.kind) {
+        dev.nymph.auto.core.model.ConditionKind.APPEAR_IMAGE -> "图片未出现"
+        dev.nymph.auto.core.model.ConditionKind.APPEAR_TEXT -> "文字未出现"
+        dev.nymph.auto.core.model.ConditionKind.APPEAR_COLOR -> "颜色未出现"
+        dev.nymph.auto.core.model.ConditionKind.APPEAR_NODE -> "节点未出现"
+        dev.nymph.auto.core.model.ConditionKind.AFTER_TIME -> "未到设定时间"
+        dev.nymph.auto.core.model.ConditionKind.COMBINE ->
+            "组合条件未满足（${cond.children.size} 个子条件）"
+        dev.nymph.auto.core.model.ConditionKind.JS_EXPR -> "JS 表达式为假"
+        dev.nymph.auto.core.model.ConditionKind.RANDOM -> "随机未中"
+        dev.nymph.auto.core.model.ConditionKind.INTERVAL -> "间隔未到"
+        dev.nymph.auto.core.model.ConditionKind.RUN_COUNT -> "运行次数条件未满足"
     }
 
     private suspend fun repeatCheck(cond: Condition): Boolean {
@@ -346,32 +374,42 @@ class ScriptRunner(
             }
             ActionType.CLICK_IMAGE -> {
                 val key = imageKey(action.imageData)
-                val hit = withRetry("目标图片「$key」", isImage = true) {
-                    vision.findImage(action.imageData, action.region, action.imageSimilarity, 0.0, density().toDouble())
-                }
+                val hit = withRetry(
+                    target = "目标图片「$key」",
+                    isImage = true,
+                    find = { vision.findImage(action.imageData, action.region, action.imageSimilarity, 0.0, density().toDouble()) },
+                    diagnose = { vision.diagnoseImage(action.imageData, action.region) },
+                    threshold = action.imageSimilarity,
+                )
                 if (hit == null) onAbnormal?.invoke("未找到目标图片（已重试至超时）：$key") else
                     dispatch(gesture.planTap(hit.cx + action.offsetX, hit.cy + action.offsetY, action.holdMs))
             }
             ActionType.CLICK_TEXT -> {
                 // 文字目标支持 /正则/ 字面量约定（与自动精灵一致）
                 val regex = action.text.startsWith("/") && action.text.endsWith("/") && action.text.length > 2
-                val hit = withRetry("目标文字「${action.text}」", isImage = false) {
-                    vision.findTextNode(action.text, regex)
-                }
+                val hit = withRetry(
+                    target = "目标文字「${action.text}」",
+                    isImage = false,
+                    find = { vision.findTextNode(action.text, regex) },
+                )
                 if (hit == null) onAbnormal?.invoke("未找到目标文字（已重试至超时）：${action.text}") else
                     dispatch(gesture.planTap(hit.centerX + action.offsetX, hit.centerY + action.offsetY, action.holdMs))
             }
             ActionType.CLICK_COLOR -> {
-                val hit = withRetry("目标颜色 #%06X".format(action.color and 0xFFFFFF), isImage = true) {
-                    vision.findColor(action.color, action.colorSimilarity, action.region)
-                }
+                val hit = withRetry(
+                    target = "目标颜色 #%06X".format(action.color and 0xFFFFFF),
+                    isImage = true,
+                    find = { vision.findColor(action.color, action.colorSimilarity, action.region) },
+                )
                 if (hit == null) onAbnormal?.invoke("未找到目标颜色（已重试至超时）") else
                     dispatch(gesture.planTap(hit.first + action.offsetX, hit.second + action.offsetY, action.holdMs))
             }
             ActionType.CLICK_NODE -> {
-                val hit = withRetry("目标节点 ${nodeDesc(action)}", isImage = false) {
-                    vision.findNode(action.nodeId, action.nodeClass, action.nodeText, action.nodeDepthMin, action.nodeDepthMax)
-                }
+                val hit = withRetry(
+                    target = "目标节点 ${nodeDesc(action)}",
+                    isImage = false,
+                    find = { vision.findNode(action.nodeId, action.nodeClass, action.nodeText, action.nodeDepthMin, action.nodeDepthMax) },
+                )
                 if (hit == null) onAbnormal?.invoke("未找到目标节点（已重试至超时）：${nodeDesc(action)}") else
                     dispatch(gesture.planTap(hit.centerX + action.offsetX, hit.centerY + action.offsetY, action.holdMs))
             }
@@ -426,9 +464,16 @@ class ScriptRunner(
 
     /**
      * 点击类目标的轮询重试：首次未命中后在 retryWindowMs 内按 retryIntervalMs
-     * 间隔重试，而不是"失去目标就罢工"秒跳。耗尽才记未命中 + dump 失败截图。
+     * 间隔重试，而不是"失去目标就罢工"秒跳。耗尽才记未命中 + dump 失败截图 +
+     * 输出最佳匹配分数归因。
      */
-    private suspend fun <T> withRetry(target: String, isImage: Boolean, find: suspend () -> T?): T? {
+    private suspend fun <T> withRetry(
+        target: String,
+        isImage: Boolean,
+        find: suspend () -> T?,
+        diagnose: (suspend () -> Double)? = null,
+        threshold: Int = 0,
+    ): T? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         var attempt = 0
         while (true) {
@@ -447,8 +492,23 @@ class ScriptRunner(
             val elapsed = android.os.SystemClock.elapsedRealtime() - t0
             if (retryWindowMs <= 0 || elapsed >= retryWindowMs) {
                 stats.miss++
-                onLog("$target 未命中（${attempt} 次尝试 / ${elapsed}ms，窗口 ${retryWindowMs}ms）")
-                if (isImage) dumpMissFrame(target)
+                val sb = StringBuilder("$target 未命中（${attempt} 次尝试 / ${elapsed}ms，窗口 ${retryWindowMs}ms）")
+                if (isImage) {
+                    dumpMissFrame(target)
+                    val best = diagnose?.invoke() ?: -1.0
+                    if (best >= 0) {
+                        val th = threshold.coerceIn(1, 100) / 100.0
+                        sb.append("；最佳 NCC ${"%.2f".format(best)} / 阈值 ${"%.2f".format(th)}")
+                        sb.append(
+                            when {
+                                best < 0.45 -> "（界面大概率没有该元素，或屏幕方向/分辨率与脚本错配）"
+                                best < th -> "（元素疑似在但匹配参数不佳：可重截模板或调低相似度）"
+                                else -> ""
+                            },
+                        )
+                    }
+                }
+                onLog(sb.toString())
                 return null
             }
             delay(retryIntervalMs)

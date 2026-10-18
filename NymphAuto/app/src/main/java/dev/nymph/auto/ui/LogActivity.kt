@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.widget.ArrayAdapter
@@ -11,10 +12,14 @@ import android.widget.Button
 import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.content.FileProvider
 import dev.nymph.auto.R
 import dev.nymph.auto.core.log.LogEntry
 import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.log.LogStore
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * 运行日志页：展示导入/执行/异常的完整流水（本地滚动文件 + 内存缓冲）。
@@ -39,6 +44,7 @@ class LogActivity : Activity() {
         tvEmpty = findViewById(R.id.tvLogEmpty)
         tvCrash = findViewById(R.id.tvCrashBanner)
         findViewById<Button>(R.id.btnLogShare).setOnClickListener { share() }
+        findViewById<Button>(R.id.btnLogBundle).setOnClickListener { exportBundle() }
         findViewById<Button>(R.id.btnLogClear).setOnClickListener {
             LogStore.clear()
             refresh()
@@ -113,5 +119,49 @@ class LogActivity : Activity() {
                 "分享日志",
             ),
         )
+    }
+
+    /**
+     * 导出调试包：logs/（运行日志+崩溃堆栈）+ debug/（失败现场截图）打成 zip 分享。
+     * 这是定位"为什么模板匹配不上"的关键材料——截图 + 日志 + 最佳 NCC 分数。
+     */
+    private fun exportBundle() {
+        val zip = runCatching { buildBundle() }.getOrNull()
+        if (zip == null) {
+            android.widget.Toast.makeText(this, "调试包生成失败（无日志或无截图）", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri: Uri = FileProvider.getUriForFile(this, "dev.nymph.auto.fileprovider", zip)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_SUBJECT, "NymphAuto 调试包")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "发送调试包（含失败截图）"))
+    }
+
+    private fun buildBundle(): File? {
+        val logsDir = File(filesDir, "logs")
+        val debugDir = File(filesDir, "debug")
+        val inputs = buildList {
+            logsDir.listFiles()?.forEach { add(it) }
+            debugDir.listFiles()?.forEach { add(it) }
+        }
+        if (inputs.isEmpty()) return null
+        val outDir = File(cacheDir, "bundles").apply { mkdirs() }
+        val out = File(outDir, "nymphauto-debug-${System.currentTimeMillis()}.zip")
+        ZipOutputStream(out.outputStream().buffered()).use { zos ->
+            inputs.forEach { f ->
+                runCatching {
+                    zos.putNextEntry(ZipEntry(if (f.parentFile?.name == "debug") "debug/${f.name}" else "logs/${f.name}"))
+                    f.inputStream().buffered().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+            }
+        }
+        // 只保留最近 3 个包，防止堆积
+        outDir.listFiles()?.sortedBy { it.lastModified() }?.dropLast(3)?.forEach { runCatching { it.delete() } }
+        return out
     }
 }

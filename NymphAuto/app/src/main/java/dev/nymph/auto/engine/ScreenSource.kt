@@ -156,6 +156,26 @@ class VisionPipeline(
         minSimilar: Int,
     ): Boolean = findImage(templateB64, region, minSimilar, 0.0, 1.0) != null
 
+    /**
+     * 匹配诊断：返回当前屏幕对该模板的全局最佳 NCC 分数（0~1，不套阈值）。
+     * 抓屏失败返回 -1。用于未命中时的归因日志：
+     *  <0.45 多半界面没有该元素/方向错配；0.45~阈值 是尺度或清晰度问题。
+     */
+    suspend fun diagnoseImage(templateB64: String, region: dev.nymph.auto.core.model.Region): Double {
+        val bmp = screenSource.grab() ?: return -1.0
+        return try {
+            val screen = bmp.toCoreImage()
+            val template = ImageOps.decodeBase64(templateB64) ?: return -1.0
+            ImageFinder.bestScore(
+                screen, template,
+                region.leftPct, region.topPct, region.rightPct, region.bottomPct,
+                0.0, 1.0,
+            )
+        } finally {
+            runCatching { bmp.recycle() }
+        }
+    }
+
     /** 节点通道：不依赖截图，全版本可用。 */
     fun findNode(
         id: String, className: String, text: String,

@@ -88,5 +88,16 @@
                 android:name="android.view.im"
                 android:resource="@xml/method" />
         </service>
+
+        <!-- 调试包分享：日志 + 失败截图经 FileProvider 授权导出（用户手动触发） -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="dev.nymph.auto.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>
