@@ -28,6 +28,7 @@ import dev.nymph.auto.engine.GestureEngine
 import dev.nymph.auto.engine.NodeFinder
 import dev.nymph.auto.engine.ScreenSource
 import dev.nymph.auto.engine.VisionPipeline
+import dev.nymph.auto.core.store.ScriptStore
 import dev.nymph.auto.log.LogStore
 import dev.nymph.auto.runner.ScriptRunner
 import dev.nymph.auto.ui.BallPanel
@@ -40,6 +41,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import java.io.File
 
 /**
  * 运行编排服务：状态机 + 悬浮球 + 通知栏控制。
@@ -55,12 +57,20 @@ class RunnerService : Service() {
         const val ACTION_TOGGLE = "dev.nymph.auto.action.TOGGLE"
         const val ACTION_STOP = "dev.nymph.auto.action.STOP"
         const val EXTRA_SCRIPT_JSON = "script_json"
+        const val EXTRA_SCRIPT_NAME = "script_name"
         const val PREFS = "nymphauto"
 
-        fun start(context: Context, scriptJson: String) {
+        /**
+         * 按脚本名启动：脚本体经本机 ScriptStore 加载，不经 Intent 传输。
+         *
+         * 为什么不用 Intent extra 传整份脚本 JSON：含图片模板的脚本编码后
+         * 常超 1MB，会触发 Android 12+ 的 Binder 事务上限
+         * （TransactionTooLargeException）导致应用直接崩溃。
+         */
+        fun startByName(context: Context, name: String) {
             val intent = Intent(context, RunnerService::class.java)
                 .setAction(ACTION_START)
-                .putExtra(EXTRA_SCRIPT_JSON, scriptJson)
+                .putExtra(EXTRA_SCRIPT_NAME, name)
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent)
             } else {
@@ -83,17 +93,26 @@ class RunnerService : Service() {
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        RunLog.i("Runner", "服务已创建（SDK ${Build.VERSION.SDK_INT}）")
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        RunLog.d("Runner", "onStartCommand action=${intent?.action}")
         when (intent?.action) {
             ACTION_START -> {
-                val parsed = intent.getStringExtra(EXTRA_SCRIPT_JSON)?.let { ScriptCodec.decode(it) }
+                val name = intent.getStringExtra(EXTRA_SCRIPT_NAME)
+                val parsed = if (name != null) {
+                    RunLog.i("Runner", "从脚本库加载「$name」")
+                    ScriptStore(File(filesDir, "scripts")).load(name)
+                } else {
+                    // 回退通道：仅用于无图片模板的小脚本直传
+                    intent.getStringExtra(EXTRA_SCRIPT_JSON)?.let { ScriptCodec.decode(it) }
+                }
                 if (parsed == null) {
-                    RunLog.e("Runner", "脚本解析失败：EXTRA_SCRIPT_JSON 无效")
-                    toast("脚本解析失败")
+                    RunLog.e("Runner", "脚本加载失败：name=$name（文件缺失或已损坏）")
+                    toast("脚本加载失败")
                     stopAll()
                     return START_NOT_STICKY
                 }
@@ -227,9 +246,11 @@ class RunnerService : Service() {
     private fun showBall() {
         if (ball != null) return
         if (!Settings.canDrawOverlays(this)) {
+            RunLog.e("Runner", "悬浮窗权限缺失，无法创建悬浮球")
             toast("缺少悬浮窗权限")
             return
         }
+        RunLog.d("Runner", "创建悬浮球")
         val v = FloatBall(this)
         val p = WindowManager.LayoutParams().apply {
             type = overlayType()
@@ -243,9 +264,14 @@ class RunnerService : Service() {
             y = resources.displayMetrics.heightPixels / 3
         }
         attachBallTouch(v, p)
-        runCatching { wm.addView(v, p) }.onFailure { toast("悬浮窗创建失败"); return }
+        runCatching { wm.addView(v, p) }.onFailure {
+            RunLog.e("Runner", "悬浮球添加失败：${it.javaClass.simpleName}: ${it.message}")
+            toast("悬浮窗创建失败")
+            return
+        }
         ball = v
         ballParams = p
+        RunLog.i("Runner", "悬浮球已显示，点击展开控制面板")
 
         // 控制面板（默认隐藏，点球展开）
         val panel = BallPanel(this).apply {

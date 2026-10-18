@@ -1,6 +1,7 @@
 package dev.nymph.auto.ui
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -16,11 +17,11 @@ import android.widget.TextView
 import android.widget.Toast
 import dev.nymph.auto.R
 import dev.nymph.auto.core.importer.Importer
-import dev.nymph.auto.core.importer.ScriptCodec
 import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.core.model.Script
 import dev.nymph.auto.core.store.ScriptStore
 import dev.nymph.auto.engine.AutoClickService
+import dev.nymph.auto.log.LogStore
 import dev.nymph.auto.service.RunnerService
 import java.io.File
 import java.text.SimpleDateFormat
@@ -73,7 +74,22 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.btnLog).setOnClickListener {
             startActivity(Intent(this, LogActivity::class.java))
         }
+        checkLastCrash()
         refreshStatus()
+    }
+
+    /** 上次运行有未捕获崩溃 → 弹窗提示查看堆栈（日志不再是「废纸」）。 */
+    private fun checkLastCrash() {
+        if (!LogStore.hasCrash()) return
+        AlertDialog.Builder(this)
+            .setTitle("检测到上次崩溃")
+            .setMessage("应用上次运行时发生了未捕获异常，完整堆栈已记录到本地日志。是否现在查看？")
+            .setPositiveButton("查看日志") { _, _ ->
+                startActivity(Intent(this, LogActivity::class.java))
+            }
+            .setNegativeButton("忽略") { _, _ -> LogStore.clearCrash() }
+            .setCancelable(true)
+            .show()
     }
 
     override fun onResume() {
@@ -171,8 +187,15 @@ class MainActivity : Activity() {
             toast("请先授予悬浮窗权限")
             return
         }
+        // 脚本先入库，服务端按名从本机加载（大脚本走 Intent 会触发 Binder 事务上限而崩溃）
+        runCatching { store.save(s) }
+            .onFailure { RunLog.w("Store", "重新入库失败：${it.message}") }
         RunLog.i("Main", "启动运行服务：「${s.name}」")
-        RunnerService.start(this, ScriptCodec.encode(s))
+        runCatching { RunnerService.startByName(this, s.name) }
+            .onFailure { e ->
+                RunLog.e("Main", "启动服务失败：${e.javaClass.simpleName}: ${e.message}")
+                toast("启动运行服务失败：${e.javaClass.simpleName}")
+            }
         moveTaskToBack(true)
     }
 

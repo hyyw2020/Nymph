@@ -45,6 +45,18 @@
     </LinearLayout>
 
     <TextView
+        android:id="@+id/tvCrashBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:padding="10dp"
+        android:background="#3B1216"
+        android:textColor="#FCA5A5"
+        android:textSize="12sp"
+        android:visibility="gone"
+        android:text="检测到上次崩溃，点击查看完整堆栈" />
+
+    <TextView
         android:id="@+id/tvLogEmpty"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
