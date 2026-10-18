@@ -233,6 +233,8 @@ data class Condition(
     // 组合条件
     val combine: Combine = Combine.ALL,
     val children: List<Condition> = emptyList(),
+    // 时间门：系统时间 >= afterTimeMs（epoch 毫秒）才满足（对标自动精灵 timeAfter 条件）
+    val afterTimeMs: Long = 0,
     // 重复检查
     val repeatCheckUntilOk: Boolean = false,
     val repeatCheckIntervalMs: Long = 1000,
@@ -242,7 +244,7 @@ data class Condition(
 @Serializable
 enum class ConditionKind {
     APPEAR_IMAGE, APPEAR_TEXT, APPEAR_COLOR, APPEAR_NODE,
-    JS_EXPR, RANDOM, INTERVAL, RUN_COUNT, COMBINE,
+    JS_EXPR, RANDOM, INTERVAL, RUN_COUNT, COMBINE, AFTER_TIME,
 }
 
 @Serializable

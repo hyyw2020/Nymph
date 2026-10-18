@@ -1,6 +1,8 @@
 package dev.nymph.auto.core.importer
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
@@ -31,3 +33,14 @@ val JsonPrimitive?.booleanOrNull: Boolean?
             else -> null
         }
     }
+
+/**
+ * 安全取原始值：字段实际是对象/数组时返回 null 而非抛异常
+ * （真实样本里 colorData 等字段在不同版本间会在字符串与对象间变化）。
+ */
+val JsonElement?.asPrimitive: JsonPrimitive?
+    get() = this as? JsonPrimitive
+
+/** 安全取对象：字段实际是原始值/数组时返回 null 而非抛异常。 */
+val JsonElement?.asObject: JsonObject?
+    get() = this as? JsonObject

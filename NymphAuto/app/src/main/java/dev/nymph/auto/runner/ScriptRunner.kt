@@ -175,6 +175,14 @@ class ScriptRunner(
                 vision.imageExists(cond.imageData, cond.region, cond.imageSimilarity)
             dev.nymph.auto.core.model.ConditionKind.APPEAR_NODE ->
                 vision.findNode(cond.nodeId, cond.nodeClass, cond.nodeText, cond.nodeDepthMin, cond.nodeDepthMax) != null
+            // 文字/颜色找图找色：走视觉管线（对标自动精灵的文字与颜色条件）
+            dev.nymph.auto.core.model.ConditionKind.APPEAR_TEXT ->
+                vision.findTextNode(cond.text, cond.textRegex) != null
+            dev.nymph.auto.core.model.ConditionKind.APPEAR_COLOR ->
+                vision.findColor(cond.color, cond.colorSimilarity, cond.region) != null
+            // 时间门：系统时间超过设定时刻才满足（对标 timeAfter）
+            dev.nymph.auto.core.model.ConditionKind.AFTER_TIME ->
+                cond.afterTimeMs > 0 && System.currentTimeMillis() >= cond.afterTimeMs
             else -> null
         }
         if (native != null) return native != cond.invert

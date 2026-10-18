@@ -46,9 +46,12 @@ object Importer {
         }
 
         // ② 自动精灵方言（版本协商用 zdjl 兼容基线，与原生 schema 版本无关）
-        if (trimmed.contains("\"actionList\"") || trimmed.contains("\"scriptBean\"") ||
-            trimmed.contains("\"actions\"") || trimmed.contains("\"action\"")
-        ) {
+        //    覆盖两种封装：单 JSON 整体导出 / 行分隔 .zjs（首行元数据 + 每行一个动作树）
+        val looksLikeZdjl = trimmed.contains("\"actionList\"") || trimmed.contains("\"scriptBean\"") ||
+            trimmed.contains("\"actions\"") || trimmed.contains("\"action\"") ||
+            trimmed.contains("\"scriptSet\"") || trimmed.contains("\"minVerCode\"") ||
+            trimmed.contains("\"posData\"")
+        if (looksLikeZdjl) {
             probeMinVerCode(trimmed)?.let { minVer ->
                 if (minVer > ZdjlImporter.COMPAT_VERSION_CODE) {
                     return null to Fail.VersionTooOld(minVer, ZdjlImporter.COMPAT_VERSION_CODE)
@@ -73,10 +76,14 @@ object Importer {
     fun importOrNull(raw: String, curVerCode: Int = Script.SCHEMA_VERSION): Result? =
         import(raw, curVerCode).first
 
-    /** 探测脚本声明的最低软件版本（zdjl 方言）。解析失败返回 null。 */
+    /** 探测脚本声明的最低软件版本（zdjl 方言）。整体 JSON 失败时按行分隔取首行。解析失败返回 null。 */
     private fun probeMinVerCode(raw: String): Int? = runCatching {
-        val root = LenientJson.parseToJsonElement(raw).jsonObject
-        (root["script"]?.jsonObject ?: root["scriptBean"]?.jsonObject ?: root)["minVerCode"]
-            ?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        val s = runCatching { LenientJson.parseToJsonElement(raw).jsonObject }
+            .getOrNull()
+            ?.let { it["script"]?.jsonObject ?: it["scriptBean"]?.jsonObject ?: it }
+            ?: raw.lineSequence().firstOrNull { it.isNotBlank() }
+                ?.let { runCatching { LenientJson.parseToJsonElement(it).jsonObject }.getOrNull() }
+            ?: return@runCatching null
+        s["minVerCode"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
     }.getOrNull()
 }

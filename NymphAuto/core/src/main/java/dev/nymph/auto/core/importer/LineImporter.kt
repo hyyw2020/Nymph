@@ -45,7 +45,8 @@ object LineImporter {
             }
         }
         if (actions.isEmpty()) return null
-        if (minVer > curVerCode) return null
+        // 版本协商：行分隔脚本的 minVerCode 是 zdjl 方言的 App 版本号，用兼容基线而非 schema 版本
+        if (minVer > ZdjlImporter.COMPAT_VERSION_CODE) return null
         return Importer.Result(
             script = Script(
                 name = name.ifEmpty { "导入脚本" },

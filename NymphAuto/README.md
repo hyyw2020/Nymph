@@ -51,9 +51,27 @@ NymphAuto/
 ## 验证状态（本机实测）
 
 - **core 模块编译**：Kotlin 2.0.21 零错误零警告通过（`kotlin-compiler-embeddable` + serialization 插件，minSdk 26 纯 JVM 部分）。
-- **单测**：`ImporterTest` 4/4 通过 —— zdjl 方言导入（名称/参考分辨率/3 动作/跳过未知/百分比坐标/`minSimilarPercent`）、版本协商拒绝未来版本脚本、行分隔截断修复、空输入报错。
+- **单测**：`ImporterTest` 6/6 通过 —— zdjl 方言导入（名称/参考分辨率/3 动作/跳过未知/百分比坐标/`minSimilarPercent`）、版本协商拒绝未来版本脚本、行分隔截断修复、空输入报错、.zjs 行分隔方言完整导入（location/posData/scriptCallbacks/conditionSet/timeAfter/imageFilter）、.zjs 版本协商。
 - **静态核查**：`MediaProjection` 全工程仅出现在注释（零代码引用）；`INTERNET` / `ACCESS_NETWORK_STATE` 均以 `tools:node="remove"` 显式移除；生效权限 7 项（对比自动精灵 28 项）。
 - **版本体系**：zdjl 方言用独立兼容基线 `COMPAT_VERSION_CODE=26000010`（被复刻版本），与原生 `SCHEMA_VERSION` 严格分离，避免误判"版本过高"。
+
+## .zjs 脚本兼容（v2.21+ 行分隔方言）
+
+自动精灵 v2.21 起导出格式为**行分隔 NDJSON 式 `.zjs`**（首行元数据 + 每行一个顶层动作树）。导入器已按真实样本（v2.21 保存、891KB/57 动作）完整适配：
+
+| 方言特性 | 处理方式 |
+| --- | --- |
+| 首行元数据（`description`=脚本名、`minVerCode`、`lastSaveScreenWidth/Height`） | 作脚本头解析；任一行非合法 JSON 即判非本方言，交回其他导入器 |
+| 顶层 `location` 动作 / `点击`+`posData{type:location,x,y}` | 统一走三级坐标回退（`posData` → `location` → 顶层），`%`/`dp`/`px` 三种单位自动识别 |
+| `控制执行`+`controlRunType` | `waitDelay` → WAIT（按 `delayUnit` 换算毫秒），`stop` → STOP |
+| `scriptCallbacks` 回调字典 | `afterExecFinish`→afterAction、`afterConditionSuc`→onActionOk、`afterExecSuc`→afterScript、`beforeCondition`→beforeConditionCheck、`afterConditionFail`→onConditionFail |
+| `conditionSet`+`matchMode`（or/and） | COMBINE 条件（ANY/ALL），子条件递归 |
+| `textFount` 嵌套文字 / `colorFound`+`colorData` 对象 | APPEAR_TEXT / APPEAR_COLOR，含坐标与区域 |
+| `timeAfter`（`"2026-03-31 04:17:02"` 绝对时间） | AFTER_TIME 时间门条件 → epoch 毫秒，执行器按系统时间比较 |
+| `posData.imageData`（点击图片的图位）/ `conditionSet` 子条件图 | convertVisual 回退链读取，23/23 模板零丢失 |
+| 单数 `imageFilter`/`filter`（`bw`/`grey`） | readFilterList 兼容对象与数组两种形态 |
+
+**宽容导入**：单动作级 `runCatching` 异常隔离 + 安全类型转换（`asPrimitive`），单个畸形步骤只计数不拖垮整包；未知类型跳过数写入导入 note。实测：891KB 真实脚本导入 103ms，57/57 动作与元数据 `count` 精确吻合，导出→再导入往返一致。
 
 ## 测试策略
 
