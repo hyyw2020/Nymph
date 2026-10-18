@@ -6,30 +6,51 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import dev.nymph.auto.R
 import dev.nymph.auto.core.importer.Importer
 import dev.nymph.auto.core.importer.ScriptCodec
+import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.core.model.Script
+import dev.nymph.auto.core.store.ScriptStore
 import dev.nymph.auto.engine.AutoClickService
 import dev.nymph.auto.service.RunnerService
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * 主界面骨架：权限引导 + 脚本导入（多方言）+ 运行入口。
- * 完整版应扩展为脚本列表/编辑器/录制器（见方案文档 M1-M4）。
+ * 主界面：权限引导 + 脚本导入（自动入库）+ 脚本库列表 + 运行入口 + 日志入口。
+ *
+ * 持久化：导入的脚本经 [ScriptStore] 写入本机 filesDir/scripts/，
+ * 下次打开 App 直接在列表中选择运行，无需重新导入。
  */
 class MainActivity : Activity() {
 
     private lateinit var tvStatus: TextView
-    private var pendingScript: Script? = null
+    private lateinit var tvScriptName: TextView
+    private lateinit var lvScripts: ListView
+    private lateinit var tvEmpty: TextView
+
+    private val store by lazy { ScriptStore(File(filesDir, "scripts")) }
+    private var items: List<ScriptStore.Item> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         tvStatus = findViewById(R.id.tvStatus)
+        tvScriptName = findViewById(R.id.tvScriptName)
+        lvScripts = findViewById(R.id.lvScripts)
+        tvEmpty = findViewById(R.id.tvScriptEmpty)
+
         findViewById<Button>(R.id.btnA11y).setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
@@ -46,14 +67,18 @@ class MainActivity : Activity() {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
             }
+            @Suppress("DEPRECATION")
             startActivityForResult(intent, REQ_IMPORT)
         }
-        findViewById<Button>(R.id.btnRun).setOnClickListener { runPending() }
+        findViewById<Button>(R.id.btnLog).setOnClickListener {
+            startActivity(Intent(this, LogActivity::class.java))
+        }
         refreshStatus()
     }
 
     override fun onResume() {
         super.onResume()
+        refreshScripts()
         refreshStatus()
     }
 
@@ -68,6 +93,33 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshScripts() {
+        items = store.list()
+        val adapter = object : ArrayAdapter<ScriptStore.Item>(this, R.layout.item_script, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = convertView ?: LayoutInflater.from(context)
+                    .inflate(R.layout.item_script, parent, false)
+                val item = items[position]
+                val time = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                    .format(Date(item.savedAt))
+                v.findViewById<TextView>(R.id.tvItemName).text = item.name
+                v.findViewById<TextView>(R.id.tvItemMeta).text = "${item.steps} 步 · 保存于 $time"
+                v.findViewById<Button>(R.id.btnItemRun).setOnClickListener { runScript(item) }
+                v.findViewById<Button>(R.id.btnItemDelete).setOnClickListener {
+                    if (store.delete(item.name)) {
+                        RunLog.i("Store", "删除脚本「${item.name}」")
+                        toast("已删除「${item.name}」")
+                        refreshScripts()
+                    }
+                }
+                return v
+            }
+        }
+        lvScripts.adapter = adapter
+        tvEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+        tvScriptName.text = if (items.isEmpty()) "尚未导入脚本" else "脚本库：${items.size} 个"
+    }
+
     @Deprecated("SAF 回调用法保留")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -76,20 +128,41 @@ class MainActivity : Activity() {
             val bytes = contentResolver.openInputStream(data.data!!)?.use { it.readBytes() }
             bytes?.toString(Charsets.UTF_8) ?: ""
         }.onSuccess { raw ->
-            when (val r = Importer.importOrNull(raw)) {
-                null -> toast("无法识别的脚本格式")
-                else -> {
-                    pendingScript = r.script
-                    toast("已导入「${r.script.name}」${r.note}")
-                    findViewById<TextView>(R.id.tvScriptName).text =
-                        "${r.script.name} · ${r.script.actions.size} 步"
-                }
+            val (res, fail) = Importer.import(raw, Script.SCHEMA_VERSION)
+            if (res == null) {
+                val reason = fail?.reason ?: "未知原因"
+                RunLog.w("Import", "导入失败：$reason")
+                toast("导入失败：$reason")
+                return@onSuccess
             }
-        }.onFailure { toast("导入失败：${it.message}") }
+            val s = res.script
+            runCatching { store.save(s) }
+                .onSuccess {
+                    RunLog.i("Import", "导入成功「${s.name}」${s.actions.size} 步${res.note}")
+                    toast("已导入并保存「${s.name}」${res.note}")
+                }
+                .onFailure {
+                    RunLog.e("Import", "保存脚本失败：${it.message}")
+                    toast("已导入「${s.name}」但保存失败：${it.message}")
+                }
+            refreshScripts()
+        }.onFailure { e ->
+            RunLog.e("Import", "读取文件失败：${e.message ?: e.javaClass.simpleName}")
+            toast("读取文件失败：${e.message}")
+        }
     }
 
-    private fun runPending() {
-        val s = pendingScript ?: run { toast("请先导入脚本"); return }
+    private fun runScript(item: ScriptStore.Item) {
+        val s = store.load(item.name) ?: run {
+            RunLog.e("Store", "读取脚本失败：${item.name}")
+            toast("脚本读取失败（文件可能已损坏）")
+            refreshScripts()
+            return
+        }
+        startRun(s)
+    }
+
+    private fun startRun(s: Script) {
         if (!AutoClickService.isEnabled(this)) {
             toast("请先开启无障碍服务")
             return
@@ -98,6 +171,7 @@ class MainActivity : Activity() {
             toast("请先授予悬浮窗权限")
             return
         }
+        RunLog.i("Main", "启动运行服务：「${s.name}」")
         RunnerService.start(this, ScriptCodec.encode(s))
         moveTaskToBack(true)
     }

@@ -1,0 +1,80 @@
+package dev.nymph.auto.ui
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import dev.nymph.auto.R
+import dev.nymph.auto.service.RunnerService
+
+/**
+ * 悬浮球展开的控制面板：开始/暂停、停止、收起。
+ *
+ * 交互约定（与悬浮球配合）：
+ *  - 点悬浮球 → 展开/收起本面板
+ *  - 长按悬浮球 → 停止并移除（快捷退出）
+ *  - 拖动悬浮球 → 移动位置（面板跟随）
+ */
+class BallPanel(context: Context) : LinearLayout(context) {
+
+    var onToggle: (() -> Unit)? = null
+    var onStop: (() -> Unit)? = null
+    var onCollapse: (() -> Unit)? = null
+
+    private val btnToggle: Button
+    private val btnStop: Button
+    private val btnCollapse: Button
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER
+        val d = resources.displayMetrics.density
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 12f * d
+            setColor(0xF21F2430.toInt())
+            setStroke((1 * d).toInt(), 0x33FFFFFF)
+        }
+        setPadding((10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt())
+
+        fun button(text: String): Button = Button(context).apply {
+            this.text = text
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(0xFFE5E7EB.toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 8f * d
+                setColor(0xFF374151.toInt())
+            }
+            minWidth = 0
+            minimumWidth = 0
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (4 * d).toInt()
+            }
+        }
+
+        btnToggle = button("开始")
+        btnStop = button("停止").apply { setTextColor(0xFFF87171.toInt()) }
+        btnCollapse = button("收起")
+        addView(btnToggle)
+        addView(btnStop)
+        addView(btnCollapse)
+
+        btnToggle.setOnClickListener { onToggle?.invoke() }
+        btnStop.setOnClickListener { onStop?.invoke() }
+        btnCollapse.setOnClickListener { onCollapse?.invoke() }
+    }
+
+    /** 按运行状态刷新主按钮文案。 */
+    fun setState(s: RunnerService.State) {
+        btnToggle.text = when (s) {
+            RunnerService.State.IDLE -> "开始"
+            RunnerService.State.RUNNING -> "暂停"
+            RunnerService.State.PAUSED -> "继续"
+        }
+    }
+}

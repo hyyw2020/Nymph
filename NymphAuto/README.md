@@ -32,9 +32,12 @@ NymphAuto/
     │   ├── ScriptRunner.kt       执行器：动作/条件/监听/变量/跳转/子脚本
     │   ├── JsEngine.kt           QuickJS 封装 + zdjl.* 兼容 shim + 降级引擎
     │   └── VariableStore.kt      12 类型变量表
-    ├── service/RunnerService.kt  前台服务 + 悬浮球 + 状态机
-    └── ui/                       MainActivity / FloatBall 骨架
+    ├── service/RunnerService.kt  前台服务 + 悬浮球/控制面板 + 状态机
+    ├── log/LogStore.kt           运行日志持久化（filesDir/logs，无网络）
+    └── ui/                       MainActivity（脚本库）/ FloatBall / BallPanel / LogActivity
 ```
+
+core 另含：`log/RunLog.kt`（日志总线，环形缓冲 500 条 + 观察者）、`store/ScriptStore.kt`（脚本库持久化：保存/列表/读取/删除，坏文件容错）。
 
 ## 接入步骤
 
@@ -51,8 +54,17 @@ NymphAuto/
 ## 验证状态（本机实测）
 
 - **core 模块编译**：Kotlin 2.0.21 零错误零警告通过（`kotlin-compiler-embeddable` + serialization 插件，minSdk 26 纯 JVM 部分）。
-- **单测**：`ImporterTest` 6/6 通过 —— zdjl 方言导入（名称/参考分辨率/3 动作/跳过未知/百分比坐标/`minSimilarPercent`）、版本协商拒绝未来版本脚本、行分隔截断修复、空输入报错、.zjs 行分隔方言完整导入（location/posData/scriptCallbacks/conditionSet/timeAfter/imageFilter）、.zjs 版本协商。
+- **单测**：**14/14 通过** —— ImporterTest 6/6（zdjl 方言导入、版本协商拒绝未来版本、行分隔截断修复、空输入报错、.zjs 行分隔方言完整导入含 timeAfter/imageFilter、.zjs 版本协商）+ RunLogTest 4/4（保序、环形缓冲 500 上限、监听器绑定/解绑、导出文本）+ ScriptStoreTest 4/4（保存/列表/读取/删除往返、同名覆盖、坏文件跳过、文件名净化、目录自动创建）。
 - **静态核查**：`MediaProjection` 全工程仅出现在注释（零代码引用）；`INTERNET` / `ACCESS_NETWORK_STATE` 均以 `tools:node="remove"` 显式移除；生效权限 7 项（对比自动精灵 28 项）。
+
+## 交互能力（差评修复项）
+
+| 能力 | 实现 |
+| --- | --- |
+| **脚本库持久化** | 导入即入库（`filesDir/scripts/*.json`），主界面列表展示名称/步数/保存时间，行内"运行/删除"；下次打开无需重新导入；同名覆盖、坏文件跳过、mtime 单调递增保证排序稳定 |
+| **运行日志** | 导入/执行/异常/状态变更全流水入 `RunLog`（内存 500 条环形）+ 落盘 `filesDir/logs/nymphauto.log`（512KB 滚动）；主界面"查看运行日志"页支持实时刷新、分享导出（系统分享面板）、清空 |
+| **浮窗控制** | 悬浮球点击展开控制面板：**开始/暂停/停止/收起**四个显式按钮；球体三态指示（灰=就绪/绿=执行中/黄=暂停）；拖动移动（面板跟随）、长按快捷停止；通知栏同步提供暂停/停止 |
+| **导入报错可读** | 失败原因细化到具体类型（空内容 / 无法识别的格式 / 版本过高需升级），Toast + 日志双通道，不再只报"无法识别" |
 - **版本体系**：zdjl 方言用独立兼容基线 `COMPAT_VERSION_CODE=26000010`（被复刻版本），与原生 `SCHEMA_VERSION` 严格分离，避免误判"版本过高"。
 
 ## .zjs 脚本兼容（v2.21+ 行分隔方言）
@@ -85,22 +97,54 @@ NymphAuto/
 
 详细方案（功能矩阵 / 降级链设计 / 里程碑 / 风险）见 `../NymphAuto-复刻方案.md`。
 
+## 开源协议与合规
+
+### 本工程协议
+
+NymphAuto 源码采用 **MIT License**（完整文本见仓库根目录 `LICENSE`）。Copyright (c) 2026 NymphAuto contributors。
+
+### 第三方依赖许可证
+
+| 组件 | 版本 | 许可证 | 用途 |
+| --- | --- | --- | --- |
+| Kotlin 标准库 | 2.0.21 | Apache License 2.0（JetBrains） | 语言运行时 |
+| kotlinx.coroutines | 1.9.0 | Apache License 2.0（JetBrains） | 协程（执行器/服务） |
+| kotlinx.serialization-json | 1.7.3 | Apache License 2.0（JetBrains） | 脚本 JSON 编解码 |
+| AndroidX core-ktx / appcompat | 1.15.0 / 1.7.0 | Apache License 2.0（AOSP） | Android 兼容层 |
+| Google Material Components | 1.12.0 | Apache License 2.0（Google） | 界面组件 |
+| JUnit 4 / Hamcrest | 4.13.2 | EPL 1.0 / BSD 3-Clause | **仅测试期**，不进入 APK |
+| Android SDK | API 26–36 | Apache License 2.0（AOSP） | 编译与平台 API |
+
+上述依赖均通过 Gradle 声明解析，未修改其源码；发行版 APK 内不含任何 GPL/AGPL 组件。QuickJS 引擎与 OCR 为**注释态可选依赖**（默认不接入，故不影响上述清单；接入时需另行核对 quickjs-ng 的 MIT 与 ML Kit 的 Apache 2.0）。
+
+### 互操作与商标声明
+
+- **无代码复用**：本工程未反编译、未打包、未引用自动精灵的任何代码、资源、素材与图标；`.zjs` 兼容仅通过解析其**公开导出的脚本文件格式**实现（属数据格式互操作）。
+- **商标归属**："自动精灵"名称、图标及相关商标归其权利人所有，本工程与之无任何关联、未经其授权，亦不代表其认可本工程。
+- **隐私与网络**：APK **不含 INTERNET 权限**（aapt2 实测核验），不收集、不上传任何数据；运行日志仅写入本机 `filesDir/logs/`，分享导出完全由用户手动触发。
+- **分发签名**：发行版 APK 使用本地生成的测试密钥签名，仅用于功能验证；再分发者应使用自有密钥重签，并对最终用户的使用行为负责。
+
+### 使用限制
+
+按 MIT 协议授予使用、复制、修改、合并、发布、分发、再授权权利，但**必须保留上述版权声明与许可声明**；使用者需自行确保其用途符合当地法律法规与目标 App 的服务条款。
+
 ## 本机构建记录（已实测出包）
 
 | 项 | 值 |
 | --- | --- |
 | 工具链 | JDK 17（Zulu 20 不满足 AGP 工具链要求）+ Gradle 8.9 + AGP 8.7.2 + SDK 36 + build-tools 36.0.0 |
-| Release APK | **`/workspace/NymphAuto-release.apk`，1.35 MB**（R8 混淆 + 资源压缩，单 dex，已 zipalign + apksigner 签名） |
-| Debug APK | `/workspace/NymphAuto-debug.apk`，6.3 MB（保留完整日志，便于排查） |
+| Release APK | **`/workspace/NymphAuto-release.apk`，1.37 MB**（R8 混淆 + 资源压缩，单 dex，已 zipalign + apksigner 签名） |
+| Debug APK | `/workspace/NymphAuto-debug.apk`，7.4 MB（保留完整日志，便于排查） |
 | 包信息 | `dev.nymph.auto` v1.0.0(1)，minSdk 26 / targetSdk 36 |
 | 权限核验 | 生效权限 6 项 + 1 项 androidx 内部动态广播权限；**无 INTERNET、无 ACCESS_NETWORK_STATE** |
-| 组件核验 | MainActivity（LAUNCHER）/ AutoClickService（accessibility-service）/ RunnerService / ImeService 均已就位 |
+| 组件核验 | MainActivity（LAUNCHER）/ LogActivity / AutoClickService（accessibility-service）/ RunnerService / ImeService 均已就位 |
 
 **构建期修复的缺陷**（已回写源码）：
 1. Manifest 的 tools 命名空间 URI 笔误（`apk/res/tools` → `tools`）导致 AAPT 拒绝 `tools:node="remove"`。
 2. `method.xml` 使用了平台 schema 中不存在的 `android:supportsInlineImage` 属性。
 3. app 模块 6 处 Kotlin 错误（`dispatch` 返回值语义、`resolvePx` 不存在、Float/Double 密度传参、`textRegex` 误用为 Action 字段、`ensureActive` 需 CoroutineContext 版本、SAF 回调可空串）——core 单测绿不代表 app 层零错，本次全量编译补齐。
 4. VIBRATOR_SERVICE 废弃警告 → VibratorManager 分支。
+5. `item_script.xml` 误用 `android:minimumWidth`（不存在该属性）→ 统一 `minWidth`；AAPT 链接期报错回写。
 
 **签名说明**：release 包使用本机生成的测试密钥签名（CN=NymphAuto），**分发前请替换为自己的签名密钥**（`keytool -genkeypair` + `apksigner sign`，或配 `signingConfigs`）。私钥不随工程分发。
 

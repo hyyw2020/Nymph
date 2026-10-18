@@ -20,6 +20,7 @@ import android.view.WindowManager
 import dev.nymph.auto.NymphApp
 import dev.nymph.auto.R
 import dev.nymph.auto.core.importer.ScriptCodec
+import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.core.model.Script
 import dev.nymph.auto.engine.AccessibilityScreenshotSource
 import dev.nymph.auto.engine.AutoClickService
@@ -27,7 +28,9 @@ import dev.nymph.auto.engine.GestureEngine
 import dev.nymph.auto.engine.NodeFinder
 import dev.nymph.auto.engine.ScreenSource
 import dev.nymph.auto.engine.VisionPipeline
+import dev.nymph.auto.log.LogStore
 import dev.nymph.auto.runner.ScriptRunner
+import dev.nymph.auto.ui.BallPanel
 import dev.nymph.auto.ui.FloatBall
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +77,8 @@ class RunnerService : Service() {
     private lateinit var wm: WindowManager
     private var ball: FloatBall? = null
     private var ballParams: WindowManager.LayoutParams? = null
+    private var panel: BallPanel? = null
+    private var panelParams: WindowManager.LayoutParams? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -87,13 +92,15 @@ class RunnerService : Service() {
             ACTION_START -> {
                 val parsed = intent.getStringExtra(EXTRA_SCRIPT_JSON)?.let { ScriptCodec.decode(it) }
                 if (parsed == null) {
+                    RunLog.e("Runner", "脚本解析失败：EXTRA_SCRIPT_JSON 无效")
                     toast("脚本解析失败")
                     stopAll()
                     return START_NOT_STICKY
                 }
                 script = parsed
+                RunLog.i("Runner", "已加载脚本「${parsed.name}」${parsed.actions.size} 步")
                 showBall()
-                toast("已就绪：${parsed.name}，点悬浮球开始")
+                toast("已就绪：${parsed.name}，点悬浮球展开控制面板")
             }
             ACTION_TOGGLE -> toggle()
             ACTION_STOP -> {
@@ -119,12 +126,16 @@ class RunnerService : Service() {
                     toast("无障碍服务未开启，请先到系统设置开启")
                     return
                 }
+                RunLog.i("Runner", "开始执行「${s.name}」")
                 val gesture = GestureEngine()
                 val screenSource: ScreenSource = AccessibilityScreenshotSource(svc)
                 val vision = VisionPipeline(screenSource, NodeFinder())
                 val js = dev.nymph.auto.runner.InMemoryEngine() // 接入 QuickJS 后替换为 QuickJsEngine
-                val r = ScriptRunner(gesture, vision, NodeFinder(), js) { msg -> /* 日志 */ }
-                r.onAbnormal = { msg -> toast(msg) }
+                val r = ScriptRunner(gesture, vision, NodeFinder(), js) { msg -> RunLog.i("Script", msg) }
+                r.onAbnormal = { msg ->
+                    RunLog.e("Script", msg)
+                    toast(msg)
+                }
                 runner = r
                 state = State.RUNNING
                 runnerJob = scope.launch {
@@ -133,14 +144,17 @@ class RunnerService : Service() {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: ScriptRunner.StopScript) {
+                        RunLog.i("Script", "脚本被停止动作终止")
                         false
                     } catch (e: Exception) {
+                        RunLog.e("Script", "执行异常：${e.message ?: e.javaClass.simpleName}")
                         toast("执行异常：${e.message}")
                         false
                     }
                     runner = null
                     runnerJob = null
                     state = State.IDLE
+                    RunLog.i("Runner", if (ok) "脚本执行完毕" else "脚本执行结束（未跑完）")
                     if (ok) toast("脚本执行完毕")
                     updateBall()
                     refreshForeground()
@@ -149,10 +163,12 @@ class RunnerService : Service() {
             State.RUNNING -> {
                 runner?.paused?.value = true
                 state = State.PAUSED
+                RunLog.i("Runner", "已暂停")
             }
             State.PAUSED -> {
                 runner?.paused?.value = false
                 state = State.RUNNING
+                RunLog.i("Runner", "已继续")
             }
         }
         vibrate(30L)
@@ -206,7 +222,7 @@ class RunnerService : Service() {
         }
     }
 
-    // ------------------------------------------------------------ 悬浮球
+    // ------------------------------------------------------------ 悬浮球 + 控制面板
 
     private fun showBall() {
         if (ball != null) return
@@ -230,7 +246,55 @@ class RunnerService : Service() {
         runCatching { wm.addView(v, p) }.onFailure { toast("悬浮窗创建失败"); return }
         ball = v
         ballParams = p
+
+        // 控制面板（默认隐藏，点球展开）
+        val panel = BallPanel(this).apply {
+            onToggle = { toggle() }
+            onStop = { stopAll() }
+            onCollapse = { hidePanel() }
+            visibility = View.GONE
+        }
+        val pp = WindowManager.LayoutParams().apply {
+            type = overlayType()
+            format = PixelFormat.TRANSLUCENT
+            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            width = dp(112)
+            height = WindowManager.LayoutParams.WRAP_CONTENT
+            gravity = Gravity.TOP or Gravity.START
+        }
+        runCatching { wm.addView(panel, pp) }.onFailure {
+            runCatching { wm.removeView(v) }
+            ball = null; ballParams = null
+            toast("控制面板创建失败")
+            return
+        }
+        this.panel = panel
+        this.panelParams = pp
+        layoutPanel(p.x, p.y)
         updateBall()
+    }
+
+    /** 面板贴在球下方（贴底则上方），并做边界收敛。 */
+    private fun layoutPanel(ballX: Int, ballY: Int) {
+        val p = panelParams ?: return
+        val v = panel ?: return
+        val dm = resources.displayMetrics
+        val panelH = dp(156)
+        p.x = ballX.coerceIn(0, (dm.widthPixels - p.width).coerceAtLeast(0))
+        p.y = if (ballY + dp(56) + panelH <= dm.heightPixels) ballY + dp(56)
+        else (ballY - panelH - dp(8)).coerceAtLeast(0)
+        runCatching { wm.updateViewLayout(v, p) }
+    }
+
+    private fun hidePanel() {
+        panel?.visibility = View.GONE
+    }
+
+    private fun togglePanel() {
+        val p = panel ?: return
+        p.visibility = if (p.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        if (p.visibility == View.VISIBLE) layoutPanel(ballParams?.x ?: 0, ballParams?.y ?: 0)
     }
 
     private fun attachBallTouch(v: FloatBall, p: WindowManager.LayoutParams) {
@@ -243,6 +307,7 @@ class RunnerService : Service() {
         val longPressRunnable = Runnable {
             longPressed = true
             vibrate(60L)
+            RunLog.i("Runner", "长按悬浮球：停止并关闭")
             toast("已停止")
             stopAll()
         }
@@ -265,12 +330,13 @@ class RunnerService : Service() {
                         p.x = (e.rawX + offX).toInt()
                         p.y = (e.rawY + offY).toInt()
                         runCatching { wm.updateViewLayout(v, p) }
+                        layoutPanel(p.x, p.y)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     v.removeCallbacks(longPressRunnable)
-                    if (!moved && !longPressed) toggle()
+                    if (!moved && !longPressed) togglePanel()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -284,13 +350,18 @@ class RunnerService : Service() {
 
     private fun updateBall() {
         ball?.setState(state)
+        panel?.setState(state)
     }
 
     private fun stopAll() {
+        RunLog.i("Runner", "停止运行并关闭悬浮球")
         runnerJob?.cancel()
         runnerJob = null
         runner = null
         state = State.IDLE
+        panel?.let { runCatching { wm.removeView(it) } }
+        panel = null
+        panelParams = null
         ball?.let { v ->
             runCatching { wm.removeView(v) }
             ball = null

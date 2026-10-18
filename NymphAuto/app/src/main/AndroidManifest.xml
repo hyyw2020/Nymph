@@ -43,6 +43,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.LogActivity"
+            android:exported="false"
+            android:parentActivityName=".ui.MainActivity" />
+
         <!--
           无障碍服务：手势注入 + 截图（Android 11+）+ 节点树。
           注意 canTakeScreenshot 而非 MediaProjection —— 不与用户录屏抢权限。
