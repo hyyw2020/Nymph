@@ -154,7 +154,7 @@ class MainActivity : Activity() {
             val s = res.script
             runCatching { store.save(s) }
                 .onSuccess {
-                    RunLog.i("Import", "导入成功「${s.name}」${s.actions.size} 步${res.note}")
+                    RunLog.i("Import", "导入成功「${s.name}」${s.totalActionCount()} 步${res.note}")
                     toast("已导入并保存「${s.name}」${res.note}")
                 }
                 .onFailure {

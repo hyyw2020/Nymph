@@ -100,24 +100,38 @@ class AutoClickService : AccessibilityService() {
     fun rootInActiveWindow(): AccessibilityNodeInfo? =
         runCatching { rootInActiveWindow }.getOrNull()
 
-    /** 屏幕真实尺寸与旋转。 */
+    /**
+     * 屏幕真实尺寸与旋转。
+     *
+     * 注意（Android 12 崩溃根因）：不能用 `Context.getDisplay()`——Service 是
+     * 非 UI context，该方法在 Android 12 抛 UnsupportedOperationException
+     * （低版本抛出的时机更晚，靠 runCatching 掩盖了）。正确做法：
+     *  1. API 30+：WindowManager.maximumWindowMetrics.bounds（与 display context 无关）
+     *  2. 回退：defaultDisplay.getRealMetrics（弃用但 Service 下可用）
+     *  3. 兜底：前台窗口根节点的屏幕 bounds（无障碍服务下最可靠）
+     */
     fun frame(): Frame? {
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return null
-        val dm = DisplayMetrics()
-        return try {
+        val size = runCatching {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val b = wm.maximumWindowMetrics.bounds
+                if (b.width() > 0 && b.height() > 0) b.width() to b.height() else null
+            } else null
+        }.getOrNull() ?: runCatching {
+            val dm = DisplayMetrics()
             @Suppress("DEPRECATION")
-            val display: Display? = if (Build.VERSION.SDK_INT >= 30) {
-                runCatching { display }.getOrNull()
-            } else {
-                @Suppress("DEPRECATION") wm.defaultDisplay
-            }
-            display ?: return null
+            wm.defaultDisplay.getRealMetrics(dm)
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) dm.widthPixels to dm.heightPixels else null
+        }.getOrNull() ?: runCatching {
+            val r = Rect()
+            rootInActiveWindow?.getBoundsInScreen(r)
+            if (r.width() > 0 && r.height() > 0) r.width() to r.height() else null
+        }.getOrNull() ?: return null
+        val rotation = runCatching {
             @Suppress("DEPRECATION")
-            display.getRealMetrics(dm)
-            Frame(dm.widthPixels, dm.heightPixels, display.rotation)
-        } catch (e: Exception) {
-            null
-        }
+            wm.defaultDisplay.rotation
+        }.getOrDefault(0)
+        return Frame(size.first, size.second, rotation)
     }
 
     companion object {

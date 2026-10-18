@@ -117,7 +117,7 @@ class RunnerService : Service() {
                     return START_NOT_STICKY
                 }
                 script = parsed
-                RunLog.i("Runner", "已加载脚本「${parsed.name}」${parsed.actions.size} 步")
+                RunLog.i("Runner", "已加载脚本「${parsed.name}」${parsed.totalActionCount()} 步")
                 showBall()
                 toast("已就绪：${parsed.name}，点悬浮球展开控制面板")
             }
@@ -145,7 +145,13 @@ class RunnerService : Service() {
                     toast("无障碍服务未开启，请先到系统设置开启")
                     return
                 }
-                RunLog.i("Runner", "开始执行「${s.name}」")
+                val f = svc.frame()
+                if (f == null) {
+                    RunLog.e("Runner", "无法获取屏幕尺寸，已取消执行（请检查无障碍服务是否正常连接）")
+                    toast("无法获取屏幕尺寸，请重新开关无障碍服务")
+                    return
+                }
+                RunLog.i("Runner", "开始执行「${s.name}」（屏幕 ${f.width}x${f.height}）")
                 val gesture = GestureEngine()
                 val screenSource: ScreenSource = AccessibilityScreenshotSource(svc)
                 val vision = VisionPipeline(screenSource, NodeFinder())

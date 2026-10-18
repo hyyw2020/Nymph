@@ -25,6 +25,18 @@ data class Script(
     val variables: List<VariableDef> = emptyList(),
     val actions: List<Action> = emptyList(),
 ) {
+    /**
+     * 含嵌套 children 与监听钩子的总动作数（UI/日志展示口径）。
+     *
+     * 行分隔 .zjs 脚本常见「3 个顶层 RUN_ACTIONS 组、57 个总动作」的结构，
+     * 顶层 actions.size 会让用户误以为只导入了 3 步——展示一律用本口径。
+     */
+    fun totalActionCount(): Int = countActions(actions)
+
+    private fun countActions(list: List<Action>): Int = list.sumOf { a ->
+        1 + countActions(a.children) + countActions(a.listeners.all())
+    }
+
     companion object {
         const val SCHEMA_VERSION = 1
     }
@@ -192,7 +204,13 @@ data class Listeners(
     val afterScript: List<Action> = emptyList(),
     val beforeConditionCheck: List<Action> = emptyList(),
     val onConditionFail: List<Action> = emptyList(),
-)
+) {
+    /** 全部 10 个时机的监听动作合并列表（统计口径用）。 */
+    fun all(): List<Action> =
+        beforeAction + afterAction + onActionFail + onActionOk +
+            beforeList + afterList + beforeScript + afterScript +
+            beforeConditionCheck + onConditionFail
+}
 
 @Serializable
 enum class ToastStyle { TOAST, NOTIFICATION, DIALOG }

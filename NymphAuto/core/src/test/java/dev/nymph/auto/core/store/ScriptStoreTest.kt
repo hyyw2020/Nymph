@@ -84,4 +84,26 @@ class ScriptStoreTest {
         assertTrue(dir.isDirectory)
         assertEquals(1, store.list().size)
     }
+
+    @Test
+    fun `步数统计含嵌套子动作与监听（行分隔脚本 3 组 57 步口径）`() {
+        val store = ScriptStore(tmp.newFolder())
+        val nested = Script(
+            name = "嵌套脚本",
+            actions = listOf(
+                Action(
+                    type = ActionType.RUN_ACTIONS,
+                    children = List(2) { Action(type = ActionType.TAP) },
+                    listeners = dev.nymph.auto.core.model.Listeners(
+                        beforeAction = listOf(Action(type = ActionType.TOAST, text = "hi")),
+                    ),
+                ),
+            ),
+        )
+        // 1 顶层组 + 2 子动作 + 1 监听动作 = 4（而非顶层 actions.size = 1）
+        assertEquals(1, nested.actions.size)
+        assertEquals(4, nested.totalActionCount())
+        store.save(nested)
+        assertEquals(4, store.list()[0].steps)
+    }
 }

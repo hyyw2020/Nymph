@@ -32,7 +32,7 @@ class ScriptStore(private val dir: File) {
             val s = runCatching { ScriptCodec.decode(f.readText()) }.getOrNull() ?: return@mapNotNull null
             Item(
                 name = s.name.ifBlank { f.nameWithoutExtension },
-                steps = s.actions.size,
+                steps = s.totalActionCount(),
                 savedAt = f.lastModified(),
                 file = f,
             )

@@ -32,6 +32,10 @@ interface ScreenSource {
 /**
  * 无障碍截图实现。仅 API 30+ 可用。
  * 注意：截图回调里 wrapHardwareBuffer → copy 成软件位图后立即回收硬件缓冲。
+ *
+ * 失败熔断：takeScreenshot 连续失败 MAX_FAILS 次后进入 COOLDOWN_MS 冷却期，
+ * 冷却期内直接快速失败——否则每个图片条件都要等满 2×3s 超时，
+ * 27 个条件的脚本会卡死数分钟（实测安卓 12 体感"假死"的次要原因）。
  */
 class AccessibilityScreenshotSource(
     private val service: AutoClickService,
@@ -48,12 +52,46 @@ class AccessibilityScreenshotSource(
         }
 
     private var lastAt = 0L
+    private var failStreak = 0
+    private var circuitOpenUntil = 0L
+    private var circuitLogged = false
+
     override fun lastGrabAt(): Long = lastAt
 
     override suspend fun grab(): Bitmap? {
-        val bmp = service.screenshotBitmap() ?: return null
-        lastAt = android.os.SystemClock.elapsedRealtime()
+        if (failStreak >= MAX_FAILS) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now < circuitOpenUntil) {
+                if (!circuitLogged) {
+                    circuitLogged = true
+                    dev.nymph.auto.core.log.RunLog.w(
+                        "Screen",
+                        "无障碍截图连续失败 $failStreak 次，进入 ${COOLDOWN_MS / 1000}s 冷却" +
+                            "（可能原因：系统正在录屏/其他应用占用截图、或当前窗口不允许截图）",
+                    )
+                }
+                return null
+            }
+            // 冷却结束，半开试探
+            failStreak = MAX_FAILS - 1
+        }
+        val bmp = service.screenshotBitmap()
+        if (bmp == null) {
+            failStreak++
+            if (failStreak >= MAX_FAILS) {
+                circuitOpenUntil = android.os.SystemClock.elapsedRealtime() + COOLDOWN_MS
+            }
+        } else {
+            failStreak = 0
+            circuitLogged = false
+            lastAt = android.os.SystemClock.elapsedRealtime()
+        }
         return bmp
+    }
+
+    companion object {
+        private const val MAX_FAILS = 3
+        private const val COOLDOWN_MS = 3000L
     }
 }
 

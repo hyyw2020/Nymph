@@ -49,6 +49,10 @@ class ScriptRunner(
 
     suspend fun run(script: Script): Boolean {
         frame = AutoClickService.live()?.frame()
+        if (frame == null) {
+            onAbnormal?.invoke("无法获取屏幕尺寸（无障碍服务未连接或显示信息不可用）")
+            return false
+        }
         scriptRefW = script.refWidth
         scriptRefH = script.refHeight
         script.variables.forEach { v ->
@@ -59,41 +63,53 @@ class ScriptRunner(
             onAbnormal?.invoke("脚本为空，已中止")
             return false
         }
+        onLog("开始执行，共 ${actions.size} 组动作${if (script.repeatCount > 1) "，重复 ${script.repeatCount} 轮" else ""}")
         val labelIndex = actions.withIndex()
             .filter { it.value.label.isNotEmpty() }
             .associate { it.value.label to it.index }
 
         var loops = 0
         var pc = 0
-        while (true) {
-            kotlin.coroutines.coroutineContext.ensureActive()
-            awaitIfPaused()
-            // 旋转校验：参考方向不一致时中止（百分比坐标在旋转后会错位）
-            frame?.let { f ->
-                if (script.refRotation != 0 && f.rotation != script.refRotation) {
-                    onAbnormal?.invoke("屏幕方向与脚本不一致，已中止")
-                    return false
+        try {
+            while (true) {
+                kotlin.coroutines.coroutineContext.ensureActive()
+                awaitIfPaused()
+                // 旋转校验：参考方向不一致时中止（百分比坐标在旋转后会错位）
+                frame?.let { f ->
+                    if (script.refRotation != 0 && f.rotation != script.refRotation) {
+                        onAbnormal?.invoke("屏幕方向与脚本不一致，已中止")
+                        return false
+                    }
+                }
+                if (pc >= actions.size) {
+                    loops++
+                    if (script.repeatCount in 1..loops) return true
+                    pc = 0
+                    continue
+                }
+                val action = actions[pc]
+                pc++
+                when (action.type) {
+                    ActionType.GOTO -> pc = labelIndex[action.label] ?: pc
+                    else -> runAction(action, script)
                 }
             }
-            if (pc >= actions.size) {
-                loops++
-                if (script.repeatCount in 1..loops) return true
-                pc = 0
-                continue
-            }
-            val action = actions[pc]
-            pc++
-            when (action.type) {
-                ActionType.GOTO -> pc = labelIndex[action.label] ?: pc
-                else -> runAction(action, script)
-            }
+        } catch (e: ScriptAbort) {
+            // 致命错误（如屏幕尺寸不可用）：已由 onAbnormal 提示，中止并标记未完成
+            return false
         }
     }
 
     // ------------------------------------------------------------ 单动作执行
 
-    private suspend fun runAction(action: Action, script: Script) {
-        if (action.disabled) return
+    private suspend fun runAction(action: Action, script: Script, inListener: Boolean = false) {
+        val desc = action.desc.takeIf { it.isNotEmpty() }?.let { "（$it）" } ?: ""
+        val prefix = if (inListener) "[监听] " else ""
+        if (action.disabled) {
+            onLog("${prefix}跳过 ${action.type}$desc（已禁用）")
+            return
+        }
+        onLog("${prefix}执行 ${action.type}$desc")
         runListeners(action.listeners.beforeAction)
 
         // 运行条件（含重复检查）
@@ -108,6 +124,7 @@ class ScriptRunner(
             runCounts[action.desc] = (runCounts[action.desc] ?: 0) + 1
             runListeners(action.listeners.onActionOk)
         } else {
+            onLog("${prefix}条件不满足，跳过 ${action.type}$desc")
             if (action.conditionFailWaitMs > 0) delay(action.conditionFailWaitMs)
             runListeners(action.listeners.onActionFail)
         }
@@ -144,6 +161,7 @@ class ScriptRunner(
             ListOrder.PARALLEL -> effective   // 手势层面串行近似（系统手势本身串行）
             ListOrder.SEQUENTIAL -> effective
         }
+        onLog("展开 ${ordered.size} 个子动作${if (action.order != ListOrder.SEQUENTIAL) "（${action.order}）" else ""}")
         runListeners(action.listeners.beforeList)
         ordered.forEach { child -> if (child.type != ActionType.GOTO) runAction(child, script) }
         runListeners(action.listeners.afterList)
@@ -204,7 +222,10 @@ class ScriptRunner(
     // ------------------------------------------------------------ 单步动作派发
 
     private suspend fun executeSingle(action: Action) {
-        val f = frame ?: run { onAbnormal?.invoke("无法获取屏幕尺寸"); return }
+        val f = frame ?: run {
+            onAbnormal?.invoke("无法获取屏幕尺寸（无障碍服务未连接或显示信息不可用），已中止")
+            throw ScriptAbort("无法获取屏幕尺寸")
+        }
         val (x, y) = resolveXY(action.x, action.y, action.unit, f)
         val (x2, y2) = resolveXY(action.x2, action.y2, action.unit, f)
         val jx = jitter(action.jitterPx, f.width)
@@ -311,7 +332,7 @@ class ScriptRunner(
     }
 
     private suspend fun runListeners(list: List<Action>) {
-        list.forEach { l -> if (l.type != ActionType.GOTO) runAction(l, Script()) }
+        list.forEach { l -> if (l.type != ActionType.GOTO) runAction(l, Script(), inListener = true) }
     }
 
     private suspend fun awaitIfPaused() {
@@ -347,6 +368,9 @@ class ScriptRunner(
         AutoClickService.live()?.resources?.displayMetrics?.density ?: 3f
 
     class StopScript : Exception()
+
+    /** 致命错误：继续执行无意义（如屏幕尺寸不可用），中止整个脚本。 */
+    class ScriptAbort(message: String) : Exception(message)
 
     companion object {
         const val MAX_DEPTH = 8
