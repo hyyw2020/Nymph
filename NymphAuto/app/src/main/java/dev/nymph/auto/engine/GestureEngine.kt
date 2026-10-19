@@ -15,6 +15,10 @@ import kotlinx.coroutines.withTimeout
  * - Mutex 保证手势不重叠（并发点击会互相取消）
  * - CompletableDeferred + withTimeout 把异步回调转同步挂起，超时不卡死
  * - dispatch 前重新校验服务实例有效性（R4 修复）
+ * - 形态随机（裁定阶段 3.2）：DOWN-UP 间 1~2 个亚像素 MOVE、滑动轻微弯曲。
+ *   注意：pressure/size 变化需要 Shizuku injectInputEvent 通道（未接入），
+ *   无障碍 dispatchGesture 只能做路径与时间形态——能力矩阵 DEGRADED 档
+ *   不承诺完整形态随机，这里做当前通道的上限。
  */
 class GestureEngine {
 
@@ -24,6 +28,11 @@ class GestureEngine {
     )
 
     private val mutex = Mutex()
+
+    /** 形态随机总开关（调试置 false 可复现精确回放；固定种子保证同序列）。 */
+    var formRandomEnabled: Boolean = true
+
+    private val rng = java.util.Random(FORM_SEED)
 
     /** @return true=系统确认完成；false=被取消/超时/服务失效 */
     suspend fun dispatch(planned: PlannedGesture): Boolean {
@@ -55,7 +64,7 @@ class GestureEngine {
     fun planTap(x: Int, y: Int, holdMs: Long): PlannedGesture {
         val hold = holdMs.coerceIn(MIN_TAP_MS, MAX_GESTURE_MS)
         val builder = GestureDescription.Builder()
-        builder.addStroke(strokeAt(x, y, 0L, hold))
+        builder.addStroke(if (formRandomEnabled) strokeHuman(x, y, hold) else strokeAt(x, y, 0L, hold))
         return PlannedGesture(builder.build(), hold + TIMEOUT_MARGIN_MS)
     }
 
@@ -79,9 +88,24 @@ class GestureEngine {
 
     fun planSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): PlannedGesture {
         val duration = durationMs.coerceIn(MIN_SWIPE_MS, MAX_GESTURE_MS)
-        val path = Path().apply {
-            moveTo(x1.toFloat(), y1.toFloat())
-            lineTo(x2.toFloat(), y2.toFloat())
+        val path = if (formRandomEnabled) {
+            // 轻微弯曲贝塞尔：垂直方向偏移约为弧长的 5%（符号随机），
+            // 比直线更接近真人滑动；formRandomEnabled=false 时退化为直线
+            val dx = (x2 - x1).toDouble()
+            val dy = (y2 - y1).toDouble()
+            val len = kotlin.math.sqrt(dx * dx + dy * dy).coerceAtLeast(1.0)
+            val bend = (rng.nextDouble() - 0.5) * len * 0.1
+            val cx = (x1 + x2) / 2.0 + (-dy / len) * bend
+            val cy = (y1 + y2) / 2.0 + (dx / len) * bend
+            Path().apply {
+                moveTo(x1.toFloat(), y1.toFloat())
+                quadTo(cx.toFloat(), cy.toFloat(), x2.toFloat(), y2.toFloat())
+            }
+        } else {
+            Path().apply {
+                moveTo(x1.toFloat(), y1.toFloat())
+                lineTo(x2.toFloat(), y2.toFloat())
+            }
         }
         val builder = GestureDescription.Builder()
         builder.addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
@@ -164,6 +188,20 @@ class GestureEngine {
         return GestureDescription.StrokeDescription(path, startTime, duration)
     }
 
+    /**
+     * 拟人点击：DOWN 后 1~2 个亚像素 MOVE（±0.5px）再 UP。
+     * 路径点按弧长在时长内均匀分布，天然形成 DOWN→MOVE→UP 的节奏。
+     */
+    private fun strokeHuman(x: Int, y: Int, hold: Long): GestureDescription.StrokeDescription {
+        val path = Path().apply {
+            moveTo(x.toFloat(), y.toFloat())
+            repeat(1 + rng.nextInt(2)) { // 1~2 个 MOVE
+                lineTo(x + (rng.nextFloat() - 0.5f), y + (rng.nextFloat() - 0.5f))
+            }
+        }
+        return GestureDescription.StrokeDescription(path, 0L, hold)
+    }
+
     companion object {
         const val MAX_STROKES = 10
         const val MIN_TAP_MS = 1L
@@ -171,5 +209,8 @@ class GestureEngine {
         const val MIN_SWIPE_MS = 10L
         const val MAX_GESTURE_MS = 60_000L
         const val TIMEOUT_MARGIN_MS = 5_000L
+
+        /** 形态随机固定种子：同序列可复现，调试可关。 */
+        private const val FORM_SEED = 0x4E794D4CL
     }
 }

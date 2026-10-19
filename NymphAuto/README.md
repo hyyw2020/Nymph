@@ -12,32 +12,38 @@
 ```
 NymphAuto/
 ├── core/                         纯 JVM，零 Android 依赖，可 100% 单测
-│   ├── model/Script.kt           领域模型：24 类动作 / 14 类条件 / 12 类变量 / 8 种滤镜
+│   ├── model/Script.kt           领域模型：24 类动作 / 14 类条件 / 12 类变量 / 8 种滤镜 / 后置断言
 │   ├── codec/ScriptCodec.kt      原生 JSON 编解码
 │   ├── importer/                 多方言导入器（"完美兼容附件脚本"的载体）
 │   │   ├── Importer.kt           路由 + 版本协商 + 明确报错
-│   │   ├── ZdjlImporter.kt       自动精灵方言（中文动作名/嵌套条件/图片 base64）
+│   │   ├── ZdjlImporter.kt       自动精灵方言（中文动作名/嵌套条件/图片 base64/中英双轨枚举）
 │   │   ├── ScriptBeanImporter.kt scriptBean 方言
 │   │   └── LineImporter.kt       行分隔方言 + 截断 JSON 修复
-│   ├── vision/ImageFinder.kt     NCC 模板匹配（积分图 + 多尺度 + 自适应降采样）
+│   ├── vision/
+│   │   ├── ImageFinder.kt        NCC 模板匹配（积分图 + 多尺度 + 自适应降采样）
+│   │   └── ImageFilters.kt       8 种滤镜（RGB/亮度/对比度/灰度/黑白/反相/颜色替换/轮廓）
+│   ├── runner/                   回放侧闭环（纯逻辑，全部有单测）
+│   │   ├── CapabilityMatrix.kt   能力矩阵四档：FULL / DEGRADED / RESTRICTED / UNAVAILABLE
+│   │   ├── Preflight.kt          预检 + 依赖清单 + 五类失败归因 + 漂移预算 + 时间抖动
+│   │   └── WaitStatus.kt         等待状态渲染（「目标」已等待 x s / 超时 y s）
 │   └── expr/ExprEngine.kt        表达式引擎契约（QuickJS 在 app 层实现）
 └── app/
     ├── engine/
-    │   ├── ScreenSource.kt       截图源抽象 + 降级链（录屏兼容核心）
-    │   ├── AutoClickService.kt   无障碍桥接：截图 + 节点树 + 全局动作
-    │   ├── GestureEngine.kt      手势规划与串行派发
-    │   ├── NodeFinder.kt         不依赖截图的节点/文字查找
+    │   ├── ScreenSource.kt       截图源抽象 + 降级链 + 滤镜 + 能力探针（录屏兼容核心）
+    │   ├── AutoClickService.kt   无障碍桥接：截图 + 节点树 + 全局动作 + 截图错误码
+    │   ├── GestureEngine.kt      手势规划与串行派发 + 形态随机（亚像素 MOVE / 贝塞尔微弯）
+    │   ├── NodeFinder.kt         不依赖截图的节点/文字查找 + 最小命中节点吸附 + 敏感节点检测
     │   └── ImeService.kt         脚本输入法（全按键 + 中文输入）
     ├── runner/
-    │   ├── ScriptRunner.kt       执行器：动作/条件/监听/变量/跳转/子脚本
+    │   ├── ScriptRunner.kt       执行器：动作/条件/监听/变量/跳转/子脚本 + 检查点闭环 + 断言归因
     │   ├── JsEngine.kt           QuickJS 封装 + zdjl.* 兼容 shim + 降级引擎
-    │   └── VariableStore.kt      12 类型变量表
-    ├── service/RunnerService.kt  前台服务 + 悬浮球/控制面板 + 状态机
+    │   └── VariableStore.kt       12 类型变量表
+    ├── service/RunnerService.kt  前台服务 + 悬浮球/控制面板 + 状态机 + 能力档位/预检拦截
     ├── log/LogStore.kt           运行日志持久化（filesDir/logs，无网络）
-    └── ui/                       MainActivity（脚本库）/ FloatBall / BallPanel / LogActivity
+    └── ui/                       MainActivity（脚本库 + 依赖摘要）/ FloatBall / BallPanel / LogActivity
 ```
 
-core 另含：`log/RunLog.kt`（日志总线，环形缓冲 500 条 + 观察者）、`store/ScriptStore.kt`（脚本库持久化：保存/列表/读取/删除，坏文件容错）。
+core 另含：`log/RunLog.kt`（日志总线，环形缓冲 500 条 + 观察者）、`store/ScriptStore.kt`（脚本库持久化 + 依赖摘要推导）、`test/resources/golden_reashenghuo.zjs`（黄金样本：891KB 真实 .zjs 一个字节不改，作导入回归铁证）。
 
 ## 接入步骤
 
@@ -54,8 +60,9 @@ core 另含：`log/RunLog.kt`（日志总线，环形缓冲 500 条 + 观察者�
 ## 验证状态（本机实测）
 
 - **core 模块编译**：Kotlin 2.0.21 零错误零警告通过（`kotlin-compiler-embeddable` + serialization 插件，minSdk 26 纯 JVM 部分）。
-- **单测**：**14/14 通过** —— ImporterTest 6/6（zdjl 方言导入、版本协商拒绝未来版本、行分隔截断修复、空输入报错、.zjs 行分隔方言完整导入含 timeAfter/imageFilter、.zjs 版本协商）+ RunLogTest 4/4（保序、环形缓冲 500 上限、监听器绑定/解绑、导出文本）+ ScriptStoreTest 4/4（保存/列表/读取/删除往返、同名覆盖、坏文件跳过、文件名净化、目录自动创建）。
-- **静态核查**：`MediaProjection` 全工程仅出现在注释（零代码引用）；`INTERNET` / `ACCESS_NETWORK_STATE` 均以 `tools:node="remove"` 显式移除；生效权限 7 项（对比自动精灵 28 项）。
+- **单测**：**55/55 通过**（Gradle `:core:test`）—— ImporterTest 6/6（zdjl 方言导入、版本协商拒绝未来版本、行分隔截断修复、空输入报错、.zjs 行分隔方言完整导入含 timeAfter/imageFilter、.zjs 版本协商）+ RunLogTest 4/4（保序、环形缓冲 500 上限、监听器绑定/解绑、导出文本）+ ScriptStoreTest 5/5（保存/列表/读取/删除往返、同名覆盖、坏文件跳过、文件名净化、目录自动创建）+ ImageFinderTest 7/7（NCC 匹配、积分图、多尺度、自适应降采样）+ ReplayChainTest 22/22（能力矩阵 5 / 依赖推导 2 / 预检 4 / 漂移预算 4 / 时间抖动 4 / 失败归因 2 / 等待渲染 1）+ GoldenScriptImportTest 11/11（黄金样本 round-trip，见下）。
+- **APK 权限实测**（aapt2 转储）：生效 7 项系统权限 + 1 项 androidx 内部动态广播权限；**无 INTERNET、无 ACCESS_NETWORK_STATE**（`tools:node="remove"` 剔除传递依赖实测有效）；对比自动精灵 28 项。
+- **静态核查**：`MediaProjection` 全工程仅出现在注释（零代码引用）。
 
 ## 交互能力（差评修复项）
 
@@ -85,10 +92,29 @@ core 另含：`log/RunLog.kt`（日志总线，环形缓冲 500 条 + 观察者�
 
 **宽容导入**：单动作级 `runCatching` 异常隔离 + 安全类型转换（`asPrimitive`），单个畸形步骤只计数不拖垮整包；未知类型跳过数写入导入 note。实测：891KB 真实脚本导入 103ms，57/57 动作与元数据 `count` 精确吻合，导出→再导入往返一致。
 
+## 精度链路与回放侧闭环
+
+对"点击没反应 / 点歪了 / 界面变了"三类高频失败，本工程不做"更准的点击"，而是做**可确认、可归因、可定点修复**：
+
+| 机制 | 实现 | 位置 |
+| --- | --- | --- |
+| **能力矩阵四档** | FULL（无障碍+截图）/ DEGRADED（缺截图，走节点通道）/ RESTRICTED（FLAG_SECURE 窗口或敏感页）/ UNAVAILABLE（AAPM 高级防护模式或无无障碍）。运行前浮窗显示档位，UNAVAILABLE 明确拦截，不带着必败的条件开跑 | `core/runner/CapabilityMatrix.kt` |
+| **AAPM 检测** | Android 17 高级防护模式（`AdvancedProtectionManager`，API 36 + `QUERY_ADVANCED_PROTECTION_MODE` 权限）会撤销非无障碍工具的权限——检测到即诚实告知，**不绕过** | `app/engine/ScreenSource.kt`（CapabilityProbe） |
+| **敏感页检测** | `isAccessibilityDataSensitive()`（Android 16 严格执行）→ 语义吸附/预览/断言在敏感页全部失效，降档 RESTRICTED 并明示 | `app/engine/NodeFinder.kt` |
+| **预检** | 导入即推导依赖清单（目标包 / 需截图 / 参考分辨率 / 方向 / 图片步骤数），运行前比对当前环境：方向或宽高比不符直接拦截并说明差异 | `core/runner/Preflight.kt` |
+| **后置断言** | 每步可声明"期望发生什么"；断言失败与坐标未命中分开归因——界面逻辑变了要重拾取（ASSERT_FAIL），还是只是这次没点到（COORD_MISS） | `core/model/Script.kt`（postCondition）+ `ScriptRunner.kt` |
+| **检查点制闭环** | 点击类动作带参考图的步骤，命中后与上一步锚点位置比对：单次修正 >8px 或累计 >40px 判"布局已变"直接失败，**不静默挪点**；闭环仅在 FULL 档启用 | `ScriptRunner.kt` + `Preflight.kt`（DriftTracker） |
+| **五类失败归因** | COORD_MISS / ASSERT_FAIL / WAIT_TIMEOUT / CHANNEL_LOST / ENV_MISMATCH，各带修复建议，浮窗 + Toast + 日志三通道上报并附步骤号 | `Preflight.kt`（FailReason） |
+| **时间抖动** | 等待/轮询间隔叠加对数正态抖动（σ=0.06 ≈ ±6%，Box-Muller + 固定种子可复现；σ=0 退化为常量） | `Preflight.kt`（JitterSampler） |
+| **形态随机** | 点击注入 1~2 个 ±0.5px 亚像素 MOVE；滑动二次贝塞尔微弯（偏移≈弧长 5%，符号随机）；固定种子可复现。pressure/size 维度需 Shizuku `injectInputEvent` 通道，**未接入**，如实标注为当前通道上限 | `app/engine/GestureEngine.kt` |
+| **D1 修复（回归铁证）** | 自动精灵顶层 `repeatCount:0` 是无限循环哨兵，旧导入器 `coerceAtLeast(1)` 吞掉导致脚本跑一轮就停；现已按引擎契约 `0=无限` 导入，黄金样本测试一个字节不改看守此回归 | `ZdjlImporter.kt` + `GoldenScriptImportTest.kt` |
+
+**当前边界（如实说明）**：录制与坐标拾取器不在本工程范围（NymphAuto 是 `.zjs` **回放引擎**，不生产脚本）；Shizuku 通道未接入，pressure/size 形态随机与 binder died 重连暂无；命中预览仅语义路径成立（`findSmallestNodeAt` 最小命中节点），像素路径无预览，结果确认依赖后置断言与实跑。
+
 ## 测试策略
 
-- `core` 全部逻辑（导入器/匹配器/模型）JVM 单测，无需设备。
-- 黄金样本：每个方言准备真实导出样例，断言 `导入→导出→再导入` 往返一致。
+- `core` 全部逻辑（导入器/匹配器/模型/闭环）JVM 单测，无需设备。
+- 黄金样本：每个方言准备真实导出样例，断言 `导入→导出→再导入` 往返一致（`热爱生活.zjs`，891585 字节 / 57 步，SHA256 `20e901fa…`，一个字节不改，作 CI 铁证）。
 - 设备冒烟：Android 8 / 11 / 13 / 14 / 16 五档，各跑"无障碍开启 → 导入 → 运行 → 暂停 → 停止"，并全程开启系统录屏验证共存。
 
 ## 合规声明
@@ -132,12 +158,14 @@ NymphAuto 源码采用 **MIT License**（完整文本见仓库根目录 `LICENSE
 
 | 项 | 值 |
 | --- | --- |
-| 工具链 | JDK 17（Zulu 20 不满足 AGP 工具链要求）+ Gradle 8.9 + AGP 8.7.2 + SDK 36 + build-tools 36.0.0 |
-| Release APK | **`/workspace/NymphAuto-release.apk`，1.37 MB**（R8 混淆 + 资源压缩，单 dex，已 zipalign + apksigner 签名） |
-| Debug APK | `/workspace/NymphAuto-debug.apk`，7.4 MB（保留完整日志，便于排查） |
+| 工具链 | JDK 20 + Gradle 9.3.0 + Kotlin 2.0.21 + Android SDK 36 + build-tools 36.0.0 |
+| Release APK | **`NymphAuto-release.apk`，1399323 字节（1.33 MB）**（R8 混淆 + 资源压缩，单 dex，zipalign + APK Signature Scheme v2/v3 签名） |
+| Debug APK | `NymphAuto-debug.apk`，6406867 字节（6.1 MB）（保留完整日志，便于排查） |
+| 单测 | **55/55 通过**（core 模块 JVM 单测） |
 | 包信息 | `dev.nymph.auto` v1.0.0(1)，minSdk 26 / targetSdk 36 |
-| 权限核验 | 生效权限 6 项 + 1 项 androidx 内部动态广播权限；**无 INTERNET、无 ACCESS_NETWORK_STATE** |
+| 权限核验 | 生效 7 项系统权限 + 1 项 androidx 内部动态广播权限；**无 INTERNET、无 ACCESS_NETWORK_STATE** |
 | 组件核验 | MainActivity（LAUNCHER）/ LogActivity / AutoClickService（accessibility-service）/ RunnerService / ImeService 均已就位 |
+| 签名 | 测试密钥 `nymphauto.jks`（CN=NymphAuto，证书 SHA-256 `361722d6…`，与 v1.0.0 首版**同钥**，支持原地升级）；**分发前请替换为自己的签名密钥**，私钥不随工程分发 |
 
 **构建期修复的缺陷**（已回写源码）：
 1. Manifest 的 tools 命名空间 URI 笔误（`apk/res/tools` → `tools`）导致 AAPT 拒绝 `tools:node="remove"`。
@@ -148,4 +176,4 @@ NymphAuto 源码采用 **MIT License**（完整文本见仓库根目录 `LICENSE
 
 **签名说明**：release 包使用本机生成的测试密钥签名（CN=NymphAuto），**分发前请替换为自己的签名密钥**（`keytool -genkeypair` + `apksigner sign`，或配 `signingConfigs`）。私钥不随工程分发。
 
-**已知边界（如实说明）**：本包未集成 QuickJS so（依赖为注释态），"运行 JS 代码/JS 函数"动作与 JS 表达式条件走内存降级引擎 `InMemoryEngine`（仅支持简单字面量）；接入步骤见上一节，补上 `libquickjs.so` 后即可切换完整引擎。OCR（ML Kit）同样为可选接入。手势、找图（NCC）、节点、条件、监听、变量、导入器均为完整实现。
+**已知边界（如实说明）**：本包未集成 QuickJS so（依赖为注释态），"运行 JS 代码/JS 函数"动作与 JS 表达式条件走内存降级引擎 `InMemoryEngine`（仅支持简单字面量）；接入步骤见上一节，补上 `libquickjs.so` 后即可切换完整引擎。OCR（ML Kit）同样为可选接入。Shizuku 通道未接入：pressure/size 维度的形态随机、安全窗口截图暂不可用（检测到即降档明示，不假装成功）。本工程是 `.zjs` **回放引擎**，不含录制与坐标拾取器。手势、找图（NCC）、节点、条件、监听、变量、导入器、能力矩阵、预检、后置断言、检查点闭环均为完整实现。

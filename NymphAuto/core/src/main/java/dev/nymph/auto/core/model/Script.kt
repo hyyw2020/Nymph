@@ -24,6 +24,7 @@ data class Script(
     val description: String = "",
     val variables: List<VariableDef> = emptyList(),
     val actions: List<Action> = emptyList(),
+    val listeners: Listeners = Listeners(),   // 脚本级监听（自动精灵 globalCallbacks/scriptCallbacks）
 ) {
     /**
      * 含嵌套 children 与监听钩子的总动作数（UI/日志展示口径）。
@@ -103,6 +104,8 @@ data class Action(
     val holdMs: Long = 100,
     val gapMs: Long = 80,
     val times: Int = 1,               // 重复次数，0 = 无限
+    val timesExp: String = "",        // times 的 __vars 表达式（varType=expression 时保留；空=用 times）
+    val fastRepeatMode: Boolean = false, // 快速重复：跳过 repeat 间的 gapMs 延迟（对标自动精灵 fastRepeatMode）
     val waitMs: Long = 500,           // 动作前等待
     val randomWaitMs: Long = 0,       // 等待随机上限（waitMs..waitMs+random）
     val jitterPx: Int = 0,            // 坐标随机抖动
@@ -114,6 +117,8 @@ data class Action(
     val text: String = "",            // 目标文字（支持 /正则/）
     val color: Long = 0L,
     val colorSimilarity: Int = 90,
+    val coordX: Double = -1.0,        // CLICK_COLOR 指定点（百分比；-1=全区域扫描）
+    val coordY: Double = -1.0,
     val imageSimilarity: Int = 80,
     val region: Region = Region(),
     val filters: List<ImageFilter> = emptyList(),
@@ -158,6 +163,11 @@ data class Action(
     val repeatCheckUntilOk: Boolean = false,
     val repeatCheckIntervalMs: Long = 1000,
     val repeatCheckMax: Int = 0,
+    // ---- 后置断言（裁定阶段 3.3）----
+    // 拾取时记录的"期望发生什么"：执行体成功后校验，失败归因为"断言失败"
+    // （目标 App 界面逻辑变了，需重拾取），区别于"坐标未命中"。
+    // 导入的 .zjs 无此字段（为 null）；机制先行，UI 接入后可由用户补录。
+    val postCondition: Condition? = null,
 )
 
 @Serializable

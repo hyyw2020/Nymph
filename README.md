@@ -21,7 +21,9 @@
 2. **完全离线** —— 无 INTERNET 权限（`tools:node="remove"` 剔除传递依赖）；无论坛/市场/登录/付费
 3. **Android 8–17** —— minSdk 26 / targetSdk 36，纯 arm64-v8a
 
-已验证：core 模块 Kotlin 2.0.21 零警告编译；导入器黄金样本单测 4/4；release APK **1.35 MB**（R8 混淆）。APK 二进制不纳入 git，见 [Releases](../../releases) 与 [NymphAuto/README.md](NymphAuto/README.md) 的构建记录。
+已验证：core 模块 Kotlin 2.0.21 零警告编译；**单测 55/55**（含 891KB 黄金样本 `.zjs` 的导入 round-trip 回归）；release APK **1.33 MB**（R8 混淆 + APK Signature Scheme v2/v3 签名）。APK 二进制不纳入 git，见 [Releases](../../releases) 与 [NymphAuto/README.md](NymphAuto/README.md) 的构建记录。
+
+在三条硬约束之上，v1.0.0 补齐**回放侧闭环**：能力矩阵四档（FULL/DEGRADED/RESTRICTED/UNAVAILABLE）、预检（依赖清单事前拦截）、后置断言、检查点制闭环 + 漂移预算（单次 8px / 累计 40px）、五类失败归因、时间抖动（对数正态 ±6%，固定种子可复现）——失败可确认、可归因、可定点修复，详见 [NymphAuto/README.md](NymphAuto/README.md)。
 
 ### 构建
 

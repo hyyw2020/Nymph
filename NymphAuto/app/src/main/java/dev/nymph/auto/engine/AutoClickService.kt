@@ -53,6 +53,15 @@ class AutoClickService : AccessibilityService() {
 
     override fun onInterrupt() { /* 无语音反馈，无需处理 */ }
 
+    /**
+     * 最近一次截图失败的错误码（0=成功或未失败）。
+     * ERROR_TAKE_SCREENSHOT_SECURE_WINDOW 表示当前窗口带 FLAG_SECURE
+     * （截图黑帧）——能力矩阵据此判 RESTRICTED 档。
+     */
+    @Volatile
+    var lastScreenshotError: Int = 0
+        private set
+
     /** 无障碍截图（API 30+）。最多重试 1 次，3s 超时。 */
     suspend fun screenshotBitmap(): Bitmap? {
         if (Build.VERSION.SDK_INT < 30) return null
@@ -65,6 +74,7 @@ class AutoClickService : AccessibilityService() {
                     Executor { it.run() },
                     object : TakeScreenshotCallback {
                         override fun onSuccess(result: ScreenshotResult) {
+                            lastScreenshotError = 0
                             try {
                                 val hardware = result.hardwareBuffer
                                 val wrapped = Bitmap.wrapHardwareBuffer(hardware, result.colorSpace)
@@ -78,6 +88,9 @@ class AutoClickService : AccessibilityService() {
                         }
 
                         override fun onFailure(errorCode: Int) {
+                            // 外传错误码：secure 窗口（黑帧）与普通失败要区分——
+                            // 前者判能力矩阵 RESTRICTED 档，后者走熔断重试
+                            lastScreenshotError = errorCode
                             done.complete(null)
                         }
                     },

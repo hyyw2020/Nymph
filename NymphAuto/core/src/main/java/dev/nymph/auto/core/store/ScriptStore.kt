@@ -2,6 +2,8 @@ package dev.nymph.auto.core.store
 
 import dev.nymph.auto.core.importer.ScriptCodec
 import dev.nymph.auto.core.model.Script
+import dev.nymph.auto.core.runner.ScriptDeps
+import dev.nymph.auto.core.runner.dependencies
 import java.io.File
 
 /**
@@ -15,8 +17,14 @@ import java.io.File
  */
 class ScriptStore(private val dir: File) {
 
-    /** 列表项（轻量：不含动作体，供 UI 展示）。 */
-    data class Item(val name: String, val steps: Int, val savedAt: Long, val file: File)
+    /** 列表项（轻量：不含动作体，供 UI 展示；含依赖清单一行摘要）。 */
+    data class Item(
+        val name: String,
+        val steps: Int,
+        val savedAt: Long,
+        val file: File,
+        val deps: ScriptDeps = ScriptDeps(),
+    )
 
     private val lock = Any()
     private var lastSaveAt = 0L
@@ -35,6 +43,7 @@ class ScriptStore(private val dir: File) {
                 steps = s.totalActionCount(),
                 savedAt = f.lastModified(),
                 file = f,
+                deps = s.dependencies(),
             )
         }
         .sortedByDescending { it.savedAt }

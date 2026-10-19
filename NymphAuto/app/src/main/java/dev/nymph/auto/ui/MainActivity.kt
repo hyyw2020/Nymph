@@ -119,7 +119,8 @@ class MainActivity : Activity() {
                 val time = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
                     .format(Date(item.savedAt))
                 v.findViewById<TextView>(R.id.tvItemName).text = item.name
-                v.findViewById<TextView>(R.id.tvItemMeta).text = "${item.steps} 步 · 保存于 $time"
+                v.findViewById<TextView>(R.id.tvItemMeta).text =
+                    "${item.steps} 步 · 保存于 $time\n依赖：${item.deps.oneLine()}"
                 v.findViewById<Button>(R.id.btnItemRun).setOnClickListener { runScript(item) }
                 v.findViewById<Button>(R.id.btnItemDelete).setOnClickListener {
                     if (store.delete(item.name)) {

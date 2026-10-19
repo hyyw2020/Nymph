@@ -131,9 +131,12 @@ object ZdjlImporter {
                 description = desc,
                 refWidth = s["screenWidth"]?.jsonPrimitive?.intOrNull ?: s["lastSaveScreenWidth"]?.jsonPrimitive?.intOrNull ?: 0,
                 refHeight = s["screenHeight"]?.jsonPrimitive?.intOrNull ?: s["lastSaveScreenHeight"]?.jsonPrimitive?.intOrNull ?: 0,
-                repeatCount = (s["repeatCount"]?.jsonPrimitive?.intOrNull ?: 1).coerceAtLeast(1),
+                // D1 根因修复：自动精灵顶层 repeatCount:0 是"无限循环"哨兵值，
+                // 引擎契约 0=无限（ScriptRunner 顶层循环），禁止再 coerceAtLeast(1)
+                repeatCount = readRepeatCount(s, 1).first.coerceAtLeast(0),
                 variables = convertVariables(s["variables"] as? JsonArray),
                 actions = actions,
+                listeners = readListeners(s),
             ),
             note = buildNote(stats),
         )
@@ -175,9 +178,11 @@ object ZdjlImporter {
                 description = meta["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
                 refWidth = meta["lastSaveScreenWidth"]?.jsonPrimitive?.intOrNull ?: 0,
                 refHeight = meta["lastSaveScreenHeight"]?.jsonPrimitive?.intOrNull ?: 0,
-                repeatCount = (meta["repeatCount"]?.jsonPrimitive?.intOrNull ?: 1).coerceAtLeast(1),
+                // D1 根因修复：同上，行分隔 .zjs 的顶层 repeatCount:0 = 无限循环
+                repeatCount = readRepeatCount(meta, 1).first.coerceAtLeast(0),
                 variables = convertVariables(meta["variables"] as? JsonArray),
                 actions = actions,
+                listeners = readListeners(meta),
             ),
             note = buildNote(stats, lineDelimited = true),
         )
@@ -219,13 +224,15 @@ object ZdjlImporter {
                 obj["scriptSet"]?.jsonArray?.forEach { c ->
                     convertAction(c.jsonObject, children, stats, depth + 1)
                 }
-                val repeat = (obj["repeatCount"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 1000)
+                val repeat = readRepeatCount(obj, 1).first.coerceIn(1, 1000)
                 base.copy(
                     type = type,
                     times = repeat,
+                    // 自动精灵 v2.21+ 的 runMode 用英文枚举（multiThread/random/sequential），
+                    // 旧版用中文（同时运行/乱序运行/顺序运行），双轨都要认
                     order = when (obj["runMode"]?.jsonPrimitive?.contentOrNull) {
-                        "同时运行" -> ListOrder.PARALLEL
-                        "乱序运行", "随机运行" -> ListOrder.RANDOM
+                        "同时运行", "multiThread", "parallel" -> ListOrder.PARALLEL
+                        "乱序运行", "随机运行", "random" -> ListOrder.RANDOM
                         else -> ListOrder.SEQUENTIAL
                     },
                     limitCount = obj["limitCount"]?.jsonPrimitive?.intOrNull ?: 0,
@@ -258,18 +265,50 @@ object ZdjlImporter {
         out.add(action.copy(condition = readCondition(obj["condition"], stats), listeners = readListeners(obj)))
     }
 
+    /**
+     * repeatCount/times 三形态容错读取：数字 / 数字字符串 / __vars 表达式对象。
+     * 自动精灵的 __vars.repeatCount 形如 {"varType":"expression","valueExp":""}，
+     * 表示该字段由表达式变量控制。返回 (数值, 表达式)；常量表达式导入期即可解，
+     * 含变量引用的保留表达式到 timesExp 供执行期求值（空=用数值）。
+     */
+    private fun readRepeatCount(obj: JsonObject, default: Int): Pair<Int, String> {
+        fun fromExpr(el: JsonObject): Pair<Int, String> {
+            if (el["varType"]?.jsonPrimitive?.contentOrNull != "expression") return default to ""
+            val exp = el["valueExp"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            exp.toIntOrNull()?.let { return it to "" }
+            return default to exp
+        }
+        return when (val direct = obj["repeatCount"]) {
+            is JsonPrimitive -> direct.intOrNull?.let { it to "" }
+                ?: direct.contentOrNull?.toIntOrNull()?.let { it to "" }
+                ?: (default to "")
+            is JsonObject -> fromExpr(direct)
+            else -> {
+                val varsExp = (obj["__vars"] as? JsonObject)?.get("repeatCount")
+                if (varsExp is JsonObject) fromExpr(varsExp) else (default to "")
+            }
+        }
+    }
+
     /** 读取公共字段：等待/重复/随机/抖动/描述/禁用。 */
-    private fun readCommon(obj: JsonObject): Action = Action(
-        desc = obj["desc"]?.jsonPrimitive?.contentOrNull ?: obj["description"]?.jsonPrimitive?.contentOrNull ?: "",
-        disabled = obj["disabled"]?.jsonPrimitive?.booleanOrNull ?: obj["enabled"]?.jsonPrimitive?.booleanOrNull?.not() ?: false,
-        waitMs = obj["delay"]?.jsonPrimitive?.longOrNull?.let { convertDelay(it, obj["delayUnit"]?.jsonPrimitive?.intOrNull ?: 0) } ?: 500L,
-        randomWaitMs = obj["randomDelay"]?.jsonPrimitive?.longOrNull ?: 0L,
-        times = obj["repeatCount"]?.jsonPrimitive?.intOrNull ?: 1,
-        gapMs = obj["repeatDelayValue"]?.jsonPrimitive?.longOrNull?.let { convertDelay(it, obj["repeatDelayUnit"]?.jsonPrimitive?.intOrNull ?: 0) } ?: 80L,
-        jitterPx = obj["randomDistance"]?.jsonPrimitive?.intOrNull ?: 0,
-        durationMs = obj["duration"]?.jsonPrimitive?.longOrNull ?: 50L,
-        holdMs = obj["touchDuration"]?.jsonPrimitive?.longOrNull ?: obj["pressDuration"]?.jsonPrimitive?.longOrNull ?: 100L,
-    )
+    private fun readCommon(obj: JsonObject): Action {
+        // repeatCount 三形态（数字/数字串/__vars 表达式）统一走 readRepeatCount；
+        // 表达式非纯常量时保留到 timesExp 供执行期求值
+        val (rc, rcExp) = readRepeatCount(obj, 1)
+        return Action(
+            desc = obj["desc"]?.jsonPrimitive?.contentOrNull ?: obj["description"]?.jsonPrimitive?.contentOrNull ?: "",
+            disabled = obj["disabled"]?.jsonPrimitive?.booleanOrNull ?: obj["enabled"]?.jsonPrimitive?.booleanOrNull?.not() ?: false,
+            waitMs = obj["delay"]?.jsonPrimitive?.longOrNull?.let { convertDelay(it, obj["delayUnit"]?.jsonPrimitive?.intOrNull ?: 0) } ?: 500L,
+            randomWaitMs = obj["randomDelay"]?.jsonPrimitive?.longOrNull ?: 0L,
+            times = rc,
+            timesExp = rcExp,
+            fastRepeatMode = obj["fastRepeatMode"]?.jsonPrimitive?.booleanOrNull ?: false,
+            gapMs = obj["repeatDelayValue"]?.jsonPrimitive?.longOrNull?.let { convertDelay(it, obj["repeatDelayUnit"]?.jsonPrimitive?.intOrNull ?: 0) } ?: 80L,
+            jitterPx = obj["randomDistance"]?.jsonPrimitive?.intOrNull ?: 0,
+            durationMs = obj["duration"]?.jsonPrimitive?.longOrNull ?: 50L,
+            holdMs = obj["touchDuration"]?.jsonPrimitive?.longOrNull ?: obj["pressDuration"]?.jsonPrimitive?.longOrNull ?: 100L,
+        )
+    }
 
     private fun convertPoint(obj: JsonObject, type: ActionType, base: Action): Action {
         val (ux, uy, unit) = readPoint(obj)
@@ -278,7 +317,7 @@ object ZdjlImporter {
         return base.copy(
             type = type,
             x = ux, y = uy, x2 = ux2, y2 = uy2, unit = unit,
-            times = (obj["repeatCount"]?.jsonPrimitive?.intOrNull ?: 1).coerceAtLeast(1),
+            times = readRepeatCount(obj, 1).first.coerceAtLeast(1),
         )
     }
 
@@ -487,10 +526,14 @@ object ZdjlImporter {
                 combine = when (obj["satisfyMode"]?.jsonPrimitive?.contentOrNull
                     ?: obj["matchMode"]?.jsonPrimitive?.contentOrNull) {
                     "满足一个", "一个满足", "or" -> Combine.ANY
-                    "满足指定个数", "指定个数" -> Combine.N
+                    "满足指定个数", "指定个数", "count" -> Combine.N
+                    "全部满足", "and" -> Combine.ALL
                     else -> Combine.ALL
                 },
-                runCountLimit = obj["satisfyCount"]?.jsonPrimitive?.intOrNull
+                // matchCount 优先：自动精灵 conditionSet 的英文 matchMode=count 时
+                // 指定个数写在 matchCount；旧版方言才用 satisfyCount/satisfyNum
+                runCountLimit = obj["matchCount"]?.jsonPrimitive?.intOrNull
+                    ?: obj["satisfyCount"]?.jsonPrimitive?.intOrNull
                     ?: obj["satisfyNum"]?.jsonPrimitive?.intOrNull ?: 1,
                 children = (obj["conditions"] as? JsonArray)?.mapNotNull { readCondition(it, stats) }.orEmpty(),
             )
@@ -502,8 +545,9 @@ object ZdjlImporter {
         fun list(key: String) = (obj[key] as? JsonArray)?.mapNotNull { el ->
             convertOne(el.jsonObject, Stats())
         }.orEmpty()
-        // v2.21 起回调是 scriptCallbacks:{"时机名": 单个动作} 的字典；旧版是顶层 listener* 数组
-        val callbacks = obj["scriptCallbacks"]?.jsonObject
+        // v2.21 起回调是 scriptCallbacks:{"时机名": 单个动作} 的字典；旧版是顶层 listener* 数组；
+        // 脚本级（.zjs 第 1 行元数据）的回调字典叫 globalCallbacks
+        val callbacks = obj["scriptCallbacks"]?.jsonObject ?: obj["globalCallbacks"]?.jsonObject
         fun cb(key: String): List<Action> {
             val v = callbacks?.get(key) ?: obj[key] ?: return emptyList()
             val one = (v as? JsonObject)?.let { convertOne(it, Stats()) }
@@ -516,7 +560,7 @@ object ZdjlImporter {
             onActionOk = list("listenerOk") + cb("afterConditionSuc"),
             beforeList = list("listenerListBefore"),
             afterList = list("listenerListAfter"),
-            beforeScript = list("listenerScriptBefore"),
+            beforeScript = list("listenerScriptBefore") + cb("beforeScript"),
             afterScript = list("listenerScriptAfter") + cb("afterExecSuc"),
             beforeConditionCheck = cb("beforeCondition"),
             onConditionFail = cb("afterConditionFail"),

@@ -58,6 +58,14 @@ class AccessibilityScreenshotSource(
     private var circuitOpenUntil = 0L
     private var circuitLogged = false
 
+    /**
+     * 最近一次抓屏失败是否由 secure 窗口（FLAG_SECURE，黑帧）引起。
+     * 能力矩阵据此判 RESTRICTED 档——注意这是"最近一次"而非粘性标记：
+     * 用户离开安全页面后应自动恢复，不需要重启。
+     */
+    var lastFailureWasSecure: Boolean = false
+        private set
+
     override fun lastGrabAt(): Long = lastAt
 
     override suspend fun grab(): Bitmap? {
@@ -80,12 +88,22 @@ class AccessibilityScreenshotSource(
         val bmp = service.screenshotBitmap()
         if (bmp == null) {
             failStreak++
+            lastFailureWasSecure =
+                service.lastScreenshotError == android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
+            if (lastFailureWasSecure) {
+                dev.nymph.auto.core.log.RunLog.w(
+                    "Screen",
+                    "当前窗口不允许截图（FLAG_SECURE，如支付/隐私页面）——能力矩阵判为受限档：" +
+                        "坐标可执行，语义吸附与闭环不可用",
+                )
+            }
             if (failStreak >= MAX_FAILS) {
                 circuitOpenUntil = android.os.SystemClock.elapsedRealtime() + COOLDOWN_MS
             }
         } else {
             failStreak = 0
             circuitLogged = false
+            lastFailureWasSecure = false
             lastAt = android.os.SystemClock.elapsedRealtime()
         }
         return bmp
@@ -104,20 +122,24 @@ class VisionPipeline(
     private val screenSource: ScreenSource,
     private val nodeFinder: NodeFinder,
 ) {
-    /** 找图：命中返回中心坐标（原图像素）。 */
+    /** 找图：命中返回中心坐标（原图像素）。filters 对 screen/template 双方应用（匹配前预处理）。 */
     suspend fun findImage(
         templateB64: String,
         region: dev.nymph.auto.core.model.Region,
         minSimilar: Int,
         refDpi: Double,
         curDensity: Double,
+        filters: List<dev.nymph.auto.core.model.ImageFilter> = emptyList(),
     ): ImageFinder.Hit? {
         val bmp = screenSource.grab() ?: return null
         return try {
             val screen = bmp.toCoreImage()
             val template = ImageOps.decodeBase64(templateB64) ?: return null
+            // 滤镜双方应用：与 ImageFilters 约定一致（单方应用会破坏特征空间一致性）
+            val fs = dev.nymph.auto.core.vision.ImageFilters.apply(screen, filters)
+            val ft = dev.nymph.auto.core.vision.ImageFilters.apply(template, filters)
             ImageFinder.find(
-                screen, template,
+                fs, ft,
                 region.leftPct, region.topPct, region.rightPct, region.bottomPct,
                 minSimilar, refDpi, curDensity,
             )
@@ -154,20 +176,27 @@ class VisionPipeline(
         templateB64: String,
         region: dev.nymph.auto.core.model.Region,
         minSimilar: Int,
-    ): Boolean = findImage(templateB64, region, minSimilar, 0.0, 1.0) != null
+        filters: List<dev.nymph.auto.core.model.ImageFilter> = emptyList(),
+    ): Boolean = findImage(templateB64, region, minSimilar, 0.0, 1.0, filters) != null
 
     /**
      * 匹配诊断：返回当前屏幕对该模板的全局最佳 NCC 分数（0~1，不套阈值）。
      * 抓屏失败返回 -1。用于未命中时的归因日志：
      *  <0.45 多半界面没有该元素/方向错配；0.45~阈值 是尺度或清晰度问题。
      */
-    suspend fun diagnoseImage(templateB64: String, region: dev.nymph.auto.core.model.Region): Double {
+    suspend fun diagnoseImage(
+        templateB64: String,
+        region: dev.nymph.auto.core.model.Region,
+        filters: List<dev.nymph.auto.core.model.ImageFilter> = emptyList(),
+    ): Double {
         val bmp = screenSource.grab() ?: return -1.0
         return try {
             val screen = bmp.toCoreImage()
             val template = ImageOps.decodeBase64(templateB64) ?: return -1.0
+            val fs = dev.nymph.auto.core.vision.ImageFilters.apply(screen, filters)
+            val ft = dev.nymph.auto.core.vision.ImageFilters.apply(template, filters)
             ImageFinder.bestScore(
-                screen, template,
+                fs, ft,
                 region.leftPct, region.topPct, region.rightPct, region.bottomPct,
                 0.0, 1.0,
             )
@@ -185,11 +214,17 @@ class VisionPipeline(
     /** 文字查找：优先节点文本（全版本），OCR 结果由 app 层在 NodeFinder 之外补充。 */
     fun findTextNode(text: String, regex: Boolean): NodeHit? = nodeFinder.findByText(text, regex)
 
-    /** 找色：区域内第一个相似度达标点（相对坐标的绝对值，原图像素）。 */
+    /**
+     * 找色：coordX/coordY 均 >= 0（百分比）时只检查该指定点（对标自动精灵
+     * colorData.x/y 的定点取色）；否则在区域内扫描第一个相似度达标点。
+     * 返回相对坐标的绝对值（原图像素）。
+     */
     suspend fun findColor(
         color: Long,
         similarity: Int,
         region: dev.nymph.auto.core.model.Region,
+        coordX: Double = -1.0,
+        coordY: Double = -1.0,
     ): Pair<Int, Int>? {
         val bmp = screenSource.grab() ?: return null
         return try {
@@ -199,6 +234,20 @@ class VisionPipeline(
         val tg = (target shr 8) and 0xFF
         val tb = target and 0xFF
         val tol = (100 - similarity.coerceIn(1, 100)) * 3 // 每通道容差
+        fun matchAt(x: Int, y: Int): Boolean {
+            if (x < 0 || y < 0 || x >= screen.width || y >= screen.height) return false
+            val c = screen.argb[y * screen.width + x]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            return Math.abs(r - tr) <= tol && Math.abs(g - tg) <= tol && Math.abs(b - tb) <= tol
+        }
+        if (coordX >= 0.0 && coordY >= 0.0) {
+            // 定点取色：colorData.x/y 是百分比坐标
+            val px = (coordX / 100.0 * screen.width).toInt()
+            val py = (coordY / 100.0 * screen.height).toInt()
+            return if (matchAt(px, py)) px to py else null
+        }
         val x0 = (region.leftPct / 100.0 * screen.width).toInt().coerceIn(0, screen.width - 1)
         val y0 = (region.topPct / 100.0 * screen.height).toInt().coerceIn(0, screen.height - 1)
         val x1 = (region.rightPct / 100.0 * screen.width).toInt().coerceIn(x0 + 1, screen.width)
@@ -262,3 +311,45 @@ data class NodeHit(
     val className: String,
     val depth: Int,
 )
+
+/**
+ * 能力探测（裁定阶段 0）：把散落各处的探测收口成一个快照，
+ * 供 CapabilityMatrix 定档，并在拾取/回放界面顶部明示档位与限制。
+ *
+ * 探测项与档位（四档）：
+ *  - 全功能：无障碍 + 截图可用，非 AAPM → 精确匹配 + 形态随机 + 检查点闭环
+ *  - 降级：  截图不可用 → 只保证点中，闭环不可用
+ *  - 受限：  命中 secure/sensitive 页 → 坐标可跑，语义吸附与闭环不可用
+ *  - 不可用：AAPM 开启或无无障碍 → 诚实告知，无豁免
+ */
+object CapabilityProbe {
+
+    fun snapshot(
+        context: android.content.Context,
+        screenSource: ScreenSource? = null,
+        nodeFinder: NodeFinder? = null,
+    ): dev.nymph.auto.core.runner.CapabilitySnapshot {
+        val a11y = AutoClickService.live() != null
+        val aapm = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= 36) {
+                context.getSystemService(
+                    android.security.advancedprotection.AdvancedProtectionManager::class.java,
+                )?.isAdvancedProtectionEnabled == true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        val secure = (screenSource as? AccessibilityScreenshotSource)?.lastFailureWasSecure == true
+        val sensitive = runCatching {
+            (nodeFinder?.countSensitiveNodes() ?: 0) > 0
+        }.getOrDefault(false)
+        return dev.nymph.auto.core.runner.CapabilitySnapshot(
+            a11yOnline = a11y,
+            aapmEnabled = aapm,
+            screenshotSupported = android.os.Build.VERSION.SDK_INT >= 30,
+            secureWindowDetected = secure,
+            sensitivePageDetected = sensitive,
+            shizukuOnline = false, // 预留：接入 Shizuku 后置 true
+        )
+    }
+}

@@ -22,8 +22,14 @@ import dev.nymph.auto.R
 import dev.nymph.auto.core.importer.ScriptCodec
 import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.core.model.Script
+import dev.nymph.auto.core.runner.CapabilityMatrix
+import dev.nymph.auto.core.runner.CapabilityTier
+import dev.nymph.auto.core.runner.EnvironmentSnapshot
+import dev.nymph.auto.core.runner.Preflight
+import dev.nymph.auto.core.runner.dependencies
 import dev.nymph.auto.engine.AccessibilityScreenshotSource
 import dev.nymph.auto.engine.AutoClickService
+import dev.nymph.auto.engine.CapabilityProbe
 import dev.nymph.auto.engine.GestureEngine
 import dev.nymph.auto.engine.NodeFinder
 import dev.nymph.auto.engine.ScreenSource
@@ -151,15 +157,59 @@ class RunnerService : Service() {
                     toast("无法获取屏幕尺寸，请重新开关无障碍服务")
                     return
                 }
-                RunLog.i("Runner", "开始执行「${s.name}」（屏幕 ${f.width}x${f.height}）")
-                val gesture = GestureEngine()
+                // ---- 能力矩阵（裁定阶段 0）：先定档，档位决定能跑成什么样 ----
+                val nodeFinder = NodeFinder()
                 val screenSource: ScreenSource = AccessibilityScreenshotSource(svc)
-                val vision = VisionPipeline(screenSource, NodeFinder())
+                val cap = CapabilityProbe.snapshot(this, screenSource, nodeFinder)
+                val tier = CapabilityMatrix.tierOf(cap)
+                panel?.setTier(CapabilityMatrix.describe(tier))
+                RunLog.i("Runner", "能力矩阵定档：${CapabilityMatrix.describe(tier)}")
+                if (tier == CapabilityTier.UNAVAILABLE) {
+                    // AAPM 开启或无无障碍：诚实告知，不做任何绕过（裁定：架构不可用）
+                    val why = if (cap.aapmEnabled) {
+                        "高级保护模式（AAPM）已开启，自动化工具无豁免，请关闭后重试"
+                    } else {
+                        "无障碍服务不可用"
+                    }
+                    RunLog.e("Runner", "能力矩阵判不可用：$why")
+                    toast(why)
+                    return
+                }
+                // ---- 预检（裁定阶段 3.1）：跑之前就知道缺什么，不匹配即拦截 ----
+                val report = Preflight.check(
+                    s,
+                    EnvironmentSnapshot(
+                        a11yOnline = cap.a11yOnline,
+                        screenshotSupported = cap.screenshotSupported,
+                        screenWidth = f.width,
+                        screenHeight = f.height,
+                        screenRotation = f.rotation,
+                        installedPackages = launchablePackages(s),
+                        aapmEnabled = cap.aapmEnabled,
+                    ),
+                )
+                if (!report.ok) {
+                    RunLog.e("Runner", "预检拦截：${report.explain()}")
+                    toast(report.explain())
+                    return
+                }
+                RunLog.i("Runner", "开始执行「${s.name}」（屏幕 ${f.width}x${f.height}，档位 $tier）")
+                val gesture = GestureEngine()
+                val vision = VisionPipeline(screenSource, nodeFinder)
                 val js = dev.nymph.auto.runner.InMemoryEngine() // 接入 QuickJS 后替换为 QuickJsEngine
-                val r = ScriptRunner(gesture, vision, NodeFinder(), js) { msg -> RunLog.i("Script", msg) }
+                val r = ScriptRunner(gesture, vision, nodeFinder, js) { msg -> RunLog.i("Script", msg) }
                 // 失败恢复：点击类未命中轮询重试 2s（而非秒跳）；失败现场截图存 filesDir/debug
                 r.retryWindowMs = 2000
                 r.debugDumpDir = File(filesDir, "debug")
+                r.capabilityTier = tier
+                // 等待浮层（裁定阶段 3.5）：主界面只显示"正在等待 X Ns / Ms"
+                r.onWaitStatus = { st -> panel?.setWait(st) }
+                // 四类归因（裁定阶段 4）：按类给出对应动作，并定位到失败步
+                r.onFail = { reason, msg, step ->
+                    val where = if (step > 0) "第 $step 步 · " else ""
+                    RunLog.e("Script", "[${reason.label}] $where$msg")
+                    toast("$where${reason.label}：${reason.action}")
+                }
                 r.onAbnormal = { msg ->
                     RunLog.e("Script", msg)
                     toast(msg)
@@ -182,6 +232,7 @@ class RunnerService : Service() {
                     runner = null
                     runnerJob = null
                     state = State.IDLE
+                    panel?.setWait(null)
                     RunLog.i("Runner", if (ok) "脚本执行完毕" else "脚本执行结束（未跑完）")
                     if (ok) toast("脚本执行完毕")
                     updateBall()
@@ -203,6 +254,15 @@ class RunnerService : Service() {
         updateBall()
         refreshForeground()
     }
+
+    /**
+     * 目标应用可启动性探测（包可见性过滤后仍准确：OPEN_APP 只需要能启动）。
+     * 不可启动的包名（未安装/不可见）会在预检里被拦下并说明。
+     */
+    private fun launchablePackages(s: Script): Set<String> = runCatching {
+        val pm = packageManager
+        s.dependencies().packages.filter { pm.getLaunchIntentForPackage(it) != null }.toSet()
+    }.getOrDefault(emptySet())
 
     // ------------------------------------------------------------ 前台通知
 
@@ -315,7 +375,8 @@ class RunnerService : Service() {
         val p = panelParams ?: return
         val v = panel ?: return
         val dm = resources.displayMetrics
-        val panelH = dp(156)
+        // 高度含能力档位行与等待浮层行（5 行）
+        val panelH = dp(200)
         p.x = ballX.coerceIn(0, (dm.widthPixels - p.width).coerceAtLeast(0))
         p.y = if (ballY + dp(56) + panelH <= dm.heightPixels) ballY + dp(56)
         else (ballY - panelH - dp(8)).coerceAtLeast(0)

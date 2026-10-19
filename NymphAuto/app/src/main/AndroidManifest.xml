@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- AAPM（高级保护模式）状态查询：Android 16+；开启时自动化工具无豁免，需诚实告知 -->
+    <uses-permission android:name="android.permission.QUERY_ADVANCED_PROTECTION_MODE" />
 
     <!-- Android 11+ 包可见性：只声明脚本需要打开/查询的 App，替代 QUERY_ALL_PACKAGES -->
     <queries>
