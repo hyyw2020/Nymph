@@ -5,6 +5,7 @@ import dev.nymph.auto.core.model.Combine
 import dev.nymph.auto.core.model.ConditionKind
 import dev.nymph.auto.core.model.FilterKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -56,6 +57,111 @@ class ImporterTest {
         val r = Importer.importOrNull(line)!!
         assertEquals(1, r.script.actions.size)
         assertTrue(r.note.contains("截断"))
+    }
+
+    @Test
+    fun `打开链接映射 OPEN_LINK 并读取链接字段`() {
+        val raw = """
+            {"name":"链接脚本","minVerCode":26000010,
+             "actions":[
+               {"type":"打开链接","link":"https://example.com/a"},
+               {"type":"打开链接","url":"market://details?id=x"},
+               {"type":"打开应用","packageName":"com.x.y"}
+             ]}
+        """.trimIndent()
+        val r = Importer.importOrNull(raw)!!
+        assertEquals(3, r.script.actions.size)
+        assertEquals(ActionType.OPEN_LINK, r.script.actions[0].type)
+        assertEquals("https://example.com/a", r.script.actions[0].linkUrl)
+        assertEquals(ActionType.OPEN_LINK, r.script.actions[1].type)
+        assertEquals("market://details?id=x", r.script.actions[1].linkUrl)
+        // 打开应用不受影响
+        assertEquals(ActionType.OPEN_APP, r.script.actions[2].type)
+        assertEquals("com.x.y", r.script.actions[2].packageName)
+    }
+
+    @Test
+    fun `执行后删变量字段导入`() {
+        val raw = """
+            {"name":"一次性变量","minVerCode":26000010,
+             "actions":[
+               {"type":"设置变量","varName":"tmp","varValue":"1","deleteVarAfter":true},
+               {"type":"设置变量","varName":"keep","varValue":"2"}
+             ]}
+        """.trimIndent()
+        val r = Importer.importOrNull(raw)!!
+        assertTrue(r.script.actions[0].deleteVarAfter)
+        assertFalse(r.script.actions[1].deleteVarAfter)
+    }
+
+    @Test
+    fun `中止条件 - 嵌套载荷规范化为 children`() {
+        val raw = """
+            {"name":"break 嵌套","minVerCode":26000010,
+             "actions":[
+               {"type":"点击","posData":{"x":"50%","y":"50%"},
+                "condition":{"type":"break","condition":{"type":"image","imageData":{"data":"__B64__"}}}}
+             ]}
+        """.trimIndent()
+        val r = Importer.importOrNull(raw)!!
+        val cond = r.script.actions[0].condition!!
+        assertEquals(ConditionKind.ABORT, cond.kind)
+        assertEquals(1, cond.children.size)
+        assertEquals(ConditionKind.APPEAR_IMAGE, cond.children[0].kind)
+        assertEquals("__B64__", cond.children[0].imageData)
+        assertFalse(cond.invert)
+    }
+
+    @Test
+    fun `中止条件 - 顶层字段载荷按类型推断`() {
+        val raw = """
+            {"name":"break 顶层","minVerCode":26000010,
+             "actions":[
+               {"type":"点击图片","imageData":{"data":"__B64__"},
+                "condition":{"type":"break","text":"任务完成","invert":true}}
+             ]}
+        """.trimIndent()
+        val r = Importer.importOrNull(raw)!!
+        val cond = r.script.actions[0].condition!!
+        assertEquals(ConditionKind.ABORT, cond.kind)
+        assertTrue("invert 应保留（取反命中）", cond.invert)
+        assertEquals(ConditionKind.APPEAR_TEXT, cond.children[0].kind)
+        assertEquals("任务完成", cond.children[0].text)
+    }
+
+    @Test
+    fun `中止条件 - 脚本级 abortCondition 导入`() {
+        val raw = """
+            {"name":"break 脚本级","minVerCode":26000010,
+             "abortCondition":{"type":"break","jsExpr":"vars.stop == 1"},
+             "actions":[{"type":"点击","posData":{"x":"50%","y":"50%"}}]}
+        """.trimIndent()
+        val r = Importer.importOrNull(raw)!!
+        val abort = r.script.abortCondition!!
+        assertEquals(ConditionKind.ABORT, abort.kind)
+        assertEquals(ConditionKind.JS_EXPR, abort.children[0].kind)
+        assertEquals("vars.stop == 1", abort.children[0].jsExpr)
+    }
+
+    @Test
+    fun `AI 找目标动作与条件导入`() {
+        val raw = """
+            {"name":"AI 脚本","minVerCode":26000010,
+             "actions":[
+               {"type":"AI找目标","aiLabel":"手机","limitArea":"0% 0% 50% 50%"},
+               {"type":"点击图片","imageData":{"data":"__B64__"},
+                "condition":{"type":"AI识别","aiDesc":"电视"}}
+             ]}
+        """.trimIndent()
+        val r = Importer.importOrNull(raw)!!
+        val ai = r.script.actions[0]
+        assertEquals(ActionType.CLICK_AI, ai.type)
+        assertEquals("手机", ai.aiLabel)
+        assertEquals(0.0, ai.region.leftPct, 0.001)
+        assertEquals(50.0, ai.region.rightPct, 0.001)
+        val cond = r.script.actions[1].condition!!
+        assertEquals(ConditionKind.APPEAR_AI, cond.kind)
+        assertEquals("电视", cond.aiLabel)
     }
 
     @Test

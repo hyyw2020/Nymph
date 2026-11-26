@@ -33,23 +33,40 @@ interface ExprEngine {
     class ExprException(message: String) : Exception(message)
 }
 
-/** 条件判断的统一入口：把 [Condition] 树编译/执行为布尔值。 */
+/**
+ * 条件判断的统一入口：把 [Condition] 树编译/执行为布尔值。
+ */
 class ConditionEvaluator(private val engine: ExprEngine) {
 
-    fun eval(cond: Condition, vars: Map<String, Any?>, runCount: (String) -> Int): Boolean {
+    /**
+     * @param runCount 运行次数查询（ScriptRunner 传入按动作描述索引的计数器）
+     * @param runCountKey RUN_COUNT 条件归属的动作键（动作描述 desc）。
+     *        历史 bug：曾经所有动作共用空键 ""，任一动作运行都会让其他动作的
+     *        "运行次数 < N"条件一起涨——次数条件全部失真。
+     */
+    fun eval(
+        cond: Condition,
+        vars: Map<String, Any?>,
+        runCount: (String) -> Int,
+        runCountKey: String = "",
+    ): Boolean {
         return when (cond.kind) {
             dev.nymph.auto.core.model.ConditionKind.JS_EXPR ->
                 runCatching { engine.evalBool(cond.jsExpr, vars) }.getOrDefault(false)
             dev.nymph.auto.core.model.ConditionKind.RANDOM ->
-                (0..100).random() < cond.randomPercent.coerceIn(0, 100)
+                // v2.9.35：采样域 0..100 共 101 值，100% 时取到 100 会被
+                // `100 < 100` 误判为不满足（1/101 概率漏触发）。改 0 until 100。
+                (0 until 100).random() < cond.randomPercent.coerceIn(0, 100)
             dev.nymph.auto.core.model.ConditionKind.RUN_COUNT ->
-                runCount("") < cond.runCountLimit
+                runCount(runCountKey) < cond.runCountLimit
             dev.nymph.auto.core.model.ConditionKind.COMBINE -> {
-                val results = cond.children.map { eval(it, vars, runCount) }
+                val results = cond.children.map { eval(it, vars, runCount, runCountKey) }
                 when (cond.combine) {
                     dev.nymph.auto.core.model.Combine.ALL -> results.all { it }
                     dev.nymph.auto.core.model.Combine.ANY -> results.any { it }
-                    dev.nymph.auto.core.model.Combine.N -> results.count { it } >= cond.runCountLimit
+                    // v2.9.35：runCountLimit 默认 0，未填阈值时 >=0 恒真，
+                    // 组合条件形同不存在；对齐 ScriptRunner 主路径的 coerceAtLeast(1)。
+                    dev.nymph.auto.core.model.Combine.N -> results.count { it } >= cond.runCountLimit.coerceAtLeast(1)
                 }
             }
             // APPEAR_* / INTERVAL 由 app 层视觉与状态机求值后经 vars 注入，

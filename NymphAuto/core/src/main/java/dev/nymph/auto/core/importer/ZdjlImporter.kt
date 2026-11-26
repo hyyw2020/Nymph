@@ -18,6 +18,7 @@ import dev.nymph.auto.core.model.VarType
 import dev.nymph.auto.core.model.VariableDef
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -63,11 +64,18 @@ object ZdjlImporter {
         "点击文字" to ActionType.CLICK_TEXT,
         "点击颜色" to ActionType.CLICK_COLOR,
         "点击节点" to ActionType.CLICK_NODE,
+        // AI 找目标（对标自动精灵"AI识别/智能识别"）：文字描述找目标，
+        // 描述字段在 aiLabel / desc / text 三个历史字段名上都可能
+        "AI找目标" to ActionType.CLICK_AI,
+        "AI识别" to ActionType.CLICK_AI,
+        "智能识别" to ActionType.CLICK_AI,
+        "点击AI" to ActionType.CLICK_AI,
+        "aiClick" to ActionType.CLICK_AI,
         "按键" to ActionType.KEY,
         "输入内容" to ActionType.INPUT,
         "打开应用" to ActionType.OPEN_APP,
         "关闭应用" to ActionType.CLOSE_APP,
-        "打开链接" to ActionType.OPEN_APP,
+        "打开链接" to ActionType.OPEN_LINK,
         "运行多个动作" to ActionType.RUN_ACTIONS,
         "运行脚本" to ActionType.RUN_SCRIPT,
         "运行JS代码" to ActionType.RUN_JS,
@@ -104,16 +112,24 @@ object ZdjlImporter {
     }
 
     private fun importWhole(root: JsonObject, curVerCode: Int): Importer.Result? {
-        // zdjl 脚本可能带外层壳：{"script": {...}} 或直接是动作列表壳
-        val s = root["script"]?.jsonObject ?: root["scriptBean"]?.jsonObject ?: root
+        // v2.9.35：外层壳取值此前用会抛异常的 .jsonObject，字段是字符串/标量时
+        // 直接在导入主路径抛出（外层调用无 try）→ 整个导入崩溃。改用安全转型，
+        // 单个坏字段退化为按原对象处理，不中断导入。
+        val s = (root["script"] as? JsonObject)
+            ?: (root["scriptBean"] as? JsonObject)
+            ?: root
         val minVer = s["minVerCode"]?.jsonPrimitive?.intOrNull ?: 0
         if (minVer > curVerCode) return null // 版本协商：由调用方转换为 Fail.VersionTooOld
 
         val stats = Stats()
         val actions = mutableListOf<Action>()
-        val rawActions = s["actions"]?.jsonArray ?: s["actionList"]?.jsonArray ?: s["config"]?.jsonArray
+        // v2.9.35：actions 标量/对象形态用 as? 安全转型；循环内每个元素也用 as?，
+        // 避免某个标量元素触发 el.jsonObject 抛异常穿透整个导入。
+        val rawActions = (s["actions"] as? JsonArray)
+            ?: (s["actionList"] as? JsonArray)
+            ?: (s["config"] as? JsonArray)
         rawActions?.forEach { el ->
-            el.jsonObject.takeIf { it.isNotEmpty() }?.let { obj ->
+            (el as? JsonObject)?.takeIf { it.isNotEmpty() }?.let { obj ->
                 // 单动作级隔离：单个动作结构异常不拖垮整包（宽容导入）
                 runCatching { convertAction(obj, actions, stats, 0) }
                     .onFailure { stats.skipped++ }
@@ -137,6 +153,9 @@ object ZdjlImporter {
                 variables = convertVariables(s["variables"] as? JsonArray),
                 actions = actions,
                 listeners = readListeners(s),
+                abortCondition = readCondition(
+                    s["abortCondition"] ?: s["breakCondition"] ?: s["stopCondition"], stats,
+                ),
             ),
             note = buildNote(stats),
         )
@@ -183,6 +202,9 @@ object ZdjlImporter {
                 variables = convertVariables(meta["variables"] as? JsonArray),
                 actions = actions,
                 listeners = readListeners(meta),
+                abortCondition = readCondition(
+                    meta["abortCondition"] ?: meta["breakCondition"] ?: meta["stopCondition"], stats,
+                ),
             ),
             note = buildNote(stats, lineDelimited = true),
         )
@@ -206,6 +228,17 @@ object ZdjlImporter {
             ActionType.MULTI_FINGER -> convertMultiFinger(obj, base)
             ActionType.CLICK_IMAGE, ActionType.CLICK_TEXT, ActionType.CLICK_COLOR -> convertVisual(obj, type, base)
             ActionType.CLICK_NODE -> convertNode(obj, base)
+            // AI 找目标：描述字段在 aiLabel / desc / text / aiDesc 上都可能
+            ActionType.CLICK_AI -> base.copy(
+                type = type,
+                aiLabel = obj["aiLabel"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["aiDesc"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["desc"]?.jsonPrimitive?.contentOrNull ?: "",
+                aiThreshold = obj["aiThreshold"]?.jsonPrimitive?.intOrNull
+                    ?: obj["minSimilarPercent"]?.jsonPrimitive?.intOrNull ?: 50,
+                region = readRegion(obj["limitArea"]?.jsonPrimitive?.contentOrNull),
+            )
             ActionType.KEY -> base.copy(type = type, keyName = obj["key"]?.jsonPrimitive?.contentOrNull ?: obj["keyName"]?.jsonPrimitive?.contentOrNull ?: "")
             ActionType.INPUT -> base.copy(
                 type = type,
@@ -216,6 +249,13 @@ object ZdjlImporter {
                 type = type,
                 packageName = obj["packageName"]?.jsonPrimitive?.contentOrNull ?: obj["packName"]?.jsonPrimitive?.contentOrNull ?: "",
                 restart = obj["restart"]?.jsonPrimitive?.booleanOrNull ?: false,
+            )
+            // 打开链接：对方字段名历史上有 link/url/linkUrl 三种写法，全部认
+            ActionType.OPEN_LINK -> base.copy(
+                type = type,
+                linkUrl = obj["link"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["url"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["linkUrl"]?.jsonPrimitive?.contentOrNull ?: "",
             )
             ActionType.RUN_ACTIONS -> {
                 // 保留包裹层（而非拍平）：自身的 condition/listeners/order/limitCount 不丢失，
@@ -262,7 +302,18 @@ object ZdjlImporter {
             )
             else -> base.copy(type = type)
         }
-        out.add(action.copy(condition = readCondition(obj["condition"], stats), listeners = readListeners(obj)))
+        out.add(
+            action.copy(
+                condition = readCondition(obj["condition"], stats),
+                listeners = readListeners(obj),
+                // 执行后删变量：对方字段名历史上写过 deleteVarAfter / delVarAfter /
+                // deleteAfterRun 三种，全部认（缺省 false）
+                deleteVarAfter = obj["deleteVarAfter"]?.jsonPrimitive?.booleanOrNull
+                    ?: obj["delVarAfter"]?.jsonPrimitive?.booleanOrNull
+                    ?: obj["deleteAfterRun"]?.jsonPrimitive?.booleanOrNull
+                    ?: false,
+            ),
+        )
     }
 
     /**
@@ -314,10 +365,14 @@ object ZdjlImporter {
         val (ux, uy, unit) = readPoint(obj)
         val end = obj["endPosData"]?.jsonObject ?: obj["posData2"]?.jsonObject
         val (ux2, uy2, _) = if (end != null) readPoint(end) else Triple(0.0, 0.0, CoordUnit.PCT)
+        // v2.9.35：动作级 repeatCount=0 在 zdjl 语义中是"无限"，与顶层一致。
+        // 此前这里 coerceAtLeast(1) 把无限吞成 1 次，同一字段在不同动作类型上
+        // 出现"无限"与"1 次"两种相反结果。统一保留 0。
+        val rc = readRepeatCount(obj, base.times).first.coerceAtLeast(0)
         return base.copy(
             type = type,
             x = ux, y = uy, x2 = ux2, y2 = uy2, unit = unit,
-            times = readRepeatCount(obj, 1).first.coerceAtLeast(1),
+            times = rc,
         )
     }
 
@@ -375,32 +430,39 @@ object ZdjlImporter {
     private fun convertVisual(obj: JsonObject, type: ActionType, base: Action): Action {
         // 视觉参数按优先级：动作顶层 > condition.image / condition.text / condition 本身
         // （v2.21 导出常把模板图/相似度/区域只放在 condition 里）
-        val cond = obj["condition"]?.jsonObject
+        val cond = obj["condition"] as? JsonObject
         val cImage = cond?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull in setOf("image", "图片") }
-            ?.get("image")?.jsonObject ?: cond
+            ?.get("image") as? JsonObject ?: cond
         val cText = cond?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull in setOf("text", "文字", "textFount") }
         // v2.21 还有两处模板图位置：
         //  1. posData.imageData——"点击图片"的坐标位本身是图位（posData.type == "image"）
         //  2. conditionSet 子条件的 image.imageData
-        val posData = obj["posData"]?.jsonObject
+        val posData = obj["posData"] as? JsonObject
         val posImage = posData?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull in setOf("image", "图片") }
         val comboImage = (cond?.get("conditions") as? JsonArray)?.firstNotNullOfOrNull { c ->
             c.jsonObject.takeIf { it["type"]?.jsonPrimitive?.contentOrNull in setOf("image", "图片") }
-                ?.get("image")?.jsonObject
+                ?.get("image") as? JsonObject
         }
-        val image = obj["imageData"]?.jsonObject ?: obj["image"]?.jsonObject ?: cImage?.get("imageData")?.jsonObject
-            ?: posImage?.get("imageData")?.jsonObject ?: comboImage?.get("imageData")?.jsonObject
+        val image = obj["imageData"] as? JsonObject ?: obj["image"] as? JsonObject ?: cImage?.get("imageData") as? JsonObject
+            ?: posImage?.get("imageData") as? JsonObject ?: comboImage?.get("imageData") as? JsonObject
         val simSrc = cImage ?: posImage ?: comboImage
         val filters = readFilters(obj["filters"] as? JsonArray)
         return base.copy(
             type = type,
             imageData = image?.get("data")?.jsonPrimitive?.contentOrNull ?: "",
             text = obj["text"]?.jsonPrimitive?.contentOrNull
-                ?: cText?.get("text")?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
-                ?: cText?.get("text")?.jsonPrimitive?.contentOrNull ?: "",
+                ?: (cText?.get("text") as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                ?: (cText?.get("text") as? JsonPrimitive)?.contentOrNull ?: "",
+            // v2.9.35：v2.21 的 colorData 是对象（见 readCondition 的 color 分支），
+            // 对其调 .jsonPrimitive 会抛异常，被单动作隔离吞掉后整条点击颜色动作丢失。
+            // 改为安全转型：对象形态取其 color/data 子字段，标量形态直取。
             color = parseColor(obj["color"]?.jsonPrimitive?.contentOrNull
                 ?: cond?.get("color")?.jsonPrimitive?.contentOrNull
-                ?: cond?.get("colorData")?.jsonPrimitive?.contentOrNull),
+                ?: (cond?.get("colorData") as? JsonPrimitive)?.contentOrNull
+                ?: (cond?.get("colorData") as? JsonObject)?.let { cd ->
+                    (cd["color"] as? JsonPrimitive)?.contentOrNull
+                        ?: (cd["data"] as? JsonPrimitive)?.contentOrNull
+                }),
             colorSimilarity = obj["minSimilarPercent"]?.jsonPrimitive?.intOrNull
                 ?: obj["colorSimilarity"]?.jsonPrimitive?.intOrNull
                 ?: cond?.get("minSimilarPercent")?.jsonPrimitive?.intOrNull ?: 90,
@@ -450,12 +512,37 @@ object ZdjlImporter {
         out.firstOrNull()
     }.getOrNull()
 
+    /**
+     * 中止条件的顶层字段载荷：按存在的字段推断类型（图片/文字/颜色/节点/JS），
+     * 复用 readCondition 的各类型读取逻辑（合成 type 键）。
+     */
+    private fun directPayload(obj: JsonObject, stats: Stats): Condition? {
+        val t = when {
+            obj["imageData"] != null || obj["image"] != null -> "image"
+            obj["text"] != null -> "text"
+            obj["colorData"] != null || obj["color"] != null -> "color"
+            obj["nodeId"] != null || obj["nodeClass"] != null -> "node"
+            obj["aiLabel"] != null || obj["aiDesc"] != null -> "ai"
+            obj["jsExpr"] != null || obj["expression"] != null -> "js"
+            else -> return null
+        }
+        return readCondition(
+            buildJsonObject {
+                obj.forEach { (k, v) -> put(k, v) }
+                put("type", JsonPrimitive(t)) // 显式 JsonElement：put 无 String 重载
+            },
+            stats,
+        )
+    }
+
     private fun readCondition(raw: Any?, stats: Stats): Condition? {
         val obj = raw as? JsonObject ?: return null
         val t = obj["type"].asPrimitive?.contentOrNull ?: return null
         // image 条件的参数可能在 obj.image 子对象里，也可能直接在 obj 上（两种版本导出格式）
-        val image = obj["image"]?.jsonObject ?: obj
-        val imageData = image["imageData"]?.jsonObject ?: obj["imageData"]?.jsonObject
+        // 注意：JsonElement.jsonObject 对非对象元素是抛异常而非安全转型（旧版 text 写成
+        // 纯字符串时曾让整条动作被单动作隔离吞掉跳过），这里一律用 as? 安全转型。
+        val image = obj["image"] as? JsonObject ?: obj
+        val imageData = image["imageData"] as? JsonObject ?: obj["imageData"] as? JsonObject
         return when (t) {
             "image", "图片" -> Condition(
                 kind = ConditionKind.APPEAR_IMAGE,
@@ -470,14 +557,15 @@ object ZdjlImporter {
             "text", "文字", "textFount" -> Condition(
                 kind = ConditionKind.APPEAR_TEXT,
                 invert = obj["invert"]?.jsonPrimitive?.booleanOrNull ?: false,
-                // v2.21 起文字在 text 子对象里：{"text":{"type":"text","text":"拾取",...}}
-                text = obj["text"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
-                    ?: obj["text"]?.jsonPrimitive?.contentOrNull ?: "",
+                // v2.21 起文字在 text 子对象里：{"text":{"type":"text","text":"拾取",...}}；
+                // 旧版是纯字符串 {"type":"text","text":"拾取"}——两种都要认
+                text = (obj["text"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                    ?: (obj["text"] as? JsonPrimitive)?.contentOrNull ?: "",
                 textRegex = obj["textRegex"]?.jsonPrimitive?.booleanOrNull ?: false,
-                region = readRegion(obj["text"]?.jsonObject?.get("limitArea")?.jsonPrimitive?.contentOrNull
+                region = readRegion((obj["text"] as? JsonObject)?.get("limitArea")?.jsonPrimitive?.contentOrNull
                     ?: obj["limitArea"]?.jsonPrimitive?.contentOrNull),
                 // v2.21 起文字条件可带单数 filter（匹配前的灰度/二值化预处理）
-                filters = readFilterList(obj["filters"] ?: obj["text"]?.jsonObject?.get("filter")),
+                filters = readFilterList(obj["filters"] ?: (obj["text"] as? JsonObject)?.get("filter")),
             )
             "node", "节点" -> Condition(
                 kind = ConditionKind.APPEAR_NODE,
@@ -486,9 +574,22 @@ object ZdjlImporter {
                 nodeClass = obj["nodeClass"]?.jsonPrimitive?.contentOrNull ?: "",
                 nodeText = obj["nodeText"]?.jsonPrimitive?.contentOrNull ?: "",
             )
+            // AI 找目标条件（对标自动精灵"AI识别"条件）：描述对应类别的物体出现即满足
+            "ai", "AI找目标", "AI识别", "智能识别", "aiFound" -> Condition(
+                kind = ConditionKind.APPEAR_AI,
+                invert = obj["invert"]?.jsonPrimitive?.booleanOrNull ?: false,
+                aiLabel = obj["aiLabel"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["aiDesc"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["desc"]?.jsonPrimitive?.contentOrNull ?: "",
+                aiThreshold = obj["aiThreshold"]?.jsonPrimitive?.intOrNull
+                    ?: obj["minSimilarPercent"]?.jsonPrimitive?.intOrNull ?: 50,
+                region = readRegion(obj["limitArea"]?.jsonPrimitive?.contentOrNull),
+            )
             "color", "颜色", "colorFound" -> {
                 // v2.21：colorData 是对象 {color,limitArea,similarPercent,x,y,limitPosX,limitPosY}
-                val cd = obj["colorData"]?.jsonObject
+                // 旧版可能直接给 color 字符串——安全转型，别把整条动作炸进跳过计数
+                val cd = obj["colorData"] as? JsonObject
                 Condition(
                     kind = ConditionKind.APPEAR_COLOR,
                     invert = obj["invert"]?.jsonPrimitive?.booleanOrNull ?: false,
@@ -520,6 +621,18 @@ object ZdjlImporter {
                 invert = obj["invert"]?.jsonPrimitive?.booleanOrNull ?: false,
                 afterTimeMs = parseTimeValue(obj["timeValue"]?.jsonPrimitive?.contentOrNull),
             )
+            // 中止条件（对标自动精灵 break）：载荷命中即中止整个脚本。
+            // 载荷优先取嵌套子条件；否则按顶层字段（图片/文字/颜色/节点/JS）构造。
+            "break", "中止", "中止条件", "breakCondition", "stop", "停止条件" -> {
+                val child = (obj["condition"] ?: obj["child"] ?: obj["breakCondition"]
+                    ?: obj["payload"])?.let { readCondition(it, stats) }
+                val payload = child ?: directPayload(obj, stats)
+                Condition(
+                    kind = ConditionKind.ABORT,
+                    invert = obj["invert"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    children = listOfNotNull(payload),
+                )
+            }
             "multi", "多个条件", "conditionSet" -> Condition(
                 kind = ConditionKind.COMBINE,
                 invert = obj["invert"]?.jsonPrimitive?.booleanOrNull ?: false,
@@ -542,12 +655,14 @@ object ZdjlImporter {
     }
 
     private fun readListeners(obj: JsonObject): Listeners {
+        // v2.9.35：数组元素此前用 el.jsonObject 强转，标量元素直接抛异常穿透
+        // 导入主路径；改 as? 安全转型，坏元素跳过不拖垮整包。
         fun list(key: String) = (obj[key] as? JsonArray)?.mapNotNull { el ->
-            convertOne(el.jsonObject, Stats())
+            (el as? JsonObject)?.let { convertOne(it, Stats()) }
         }.orEmpty()
         // v2.21 起回调是 scriptCallbacks:{"时机名": 单个动作} 的字典；旧版是顶层 listener* 数组；
         // 脚本级（.zjs 第 1 行元数据）的回调字典叫 globalCallbacks
-        val callbacks = obj["scriptCallbacks"]?.jsonObject ?: obj["globalCallbacks"]?.jsonObject
+        val callbacks = (obj["scriptCallbacks"] as? JsonObject) ?: (obj["globalCallbacks"] as? JsonObject)
         fun cb(key: String): List<Action> {
             val v = callbacks?.get(key) ?: obj[key] ?: return emptyList()
             val one = (v as? JsonObject)?.let { convertOne(it, Stats()) }

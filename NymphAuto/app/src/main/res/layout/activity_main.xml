@@ -52,6 +52,13 @@
         android:layout_marginTop="8dp"
         android:text="导入脚本（自动精灵/.zjs/行格式）" />
 
+    <Button
+        android:id="@+id/btnRecord"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="开始录制脚本（不占用录屏权限）" />
+
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

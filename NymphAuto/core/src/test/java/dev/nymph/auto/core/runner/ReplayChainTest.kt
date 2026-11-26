@@ -121,6 +121,25 @@ class ReplayChainTest {
         assertFalse(script.dependencies().needsScreenshot)
     }
 
+    @Test
+    fun `AI 步骤计入截图依赖并单独标记`() {
+        val script = Script(
+            name = "AI 脚本",
+            actions = listOf(
+                Action(type = ActionType.CLICK_AI, aiLabel = "手机"),
+                Action(
+                    type = ActionType.TAP,
+                    condition = Condition(kind = ConditionKind.APPEAR_AI, aiLabel = "电视"),
+                ),
+            ),
+        )
+        val deps = script.dependencies()
+        assertTrue("AI 步骤要抓屏，一并计入截图依赖", deps.needsScreenshot)
+        assertTrue(deps.needsAi)
+        assertEquals(2, deps.aiStepCount)
+        assertTrue(deps.oneLine().contains("AI找目标"))
+    }
+
     // ------------------------------------------------------------ 预检（阶段 3.1）
 
     private fun envOk() = EnvironmentSnapshot(
@@ -145,18 +164,102 @@ class ReplayChainTest {
         assertTrue(Preflight.check(script, envOk()).ok)
     }
 
+    // ---- v2.9.32 方向无关预检：方向差异对所有脚本降级为非阻断告警 ----
+
     @Test
-    fun `方向相反时预检拦截并说明`() {
+    fun `含图片模板的脚本方向相反只告警不拦截`() {
+        // v2.9.32：运行期帧归一化（当前帧旋回拾取几何）+ 落点反变换，使依赖
+        // 图片模板的脚本同样具备方向自适应能力；预检不再据方向差异阻断执行。
         val script = Script(
             name = "s",
             refWidth = 1080,
             refHeight = 2400,
-            actions = listOf(Action(type = ActionType.TAP)),
+            actions = listOf(Action(type = ActionType.CLICK_IMAGE, imageData = "x")),
         )
         val report = Preflight.check(script, envOk().copy(screenWidth = 2400, screenHeight = 1080))
+        assertTrue(report.explain(), report.ok)
+        assertTrue(report.warnings.any { it.contains("方向") })
+        assertTrue(report.warningsText().contains("不阻断"))
+        assertFalse(report.problems.any { it.contains("方向") })
+    }
+
+    @Test
+    fun `纯坐标脚本方向相反只告警不拦截`() {
+        // 现场日志：录制时 1280×2800、运行时 2800×1280 的 30 步坐标手势脚本，
+        // 被「屏幕方向与脚本相反」拦下 12 次。百分比坐标与方向无关，应可回放。
+        val script = Script(
+            name = "录制 11-15",
+            refWidth = 1280,
+            refHeight = 2800,
+            actions = listOf(Action(type = ActionType.TAP), Action(type = ActionType.SWIPE)),
+        )
+        val report = Preflight.check(script, envOk().copy(screenWidth = 2800, screenHeight = 1280))
+        assertTrue(report.explain(), report.ok)
+        assertTrue(report.warnings.any { it.contains("方向") })
+        assertTrue(report.warningsText().contains("不阻断"))
+        assertFalse(report.problems.any { it.contains("方向") })
+    }
+
+    @Test
+    fun `纯坐标脚本宽高比差异大也只告警`() {
+        val script = Script(
+            name = "s",
+            refWidth = 1000,
+            refHeight = 2000,
+            actions = listOf(Action(type = ActionType.TAP)),
+        )
+        val report = Preflight.check(script, envOk().copy(screenWidth = 1000, screenHeight = 3000))
+        assertTrue(report.explain(), report.ok)
+        assertTrue(report.warnings.any { it.contains("宽高比") })
+    }
+
+    // ---- v2.9.27 包可见性：查不到不等于未安装 ----
+
+    @Test
+    fun `包可见性受限时缺失目标应用只告警不拦截`() {
+        // 现场日志：com.hihonor.gameassistant 录制阶段刚采集 55 个事件，
+        // 回放预检却因 getLaunchIntentForPackage==null 判「未安装」拦下 12 次。
+        val script = Script(
+            name = "录制 11-15",
+            actions = listOf(Action(type = ActionType.OPEN_APP, packageName = "com.hihonor.gameassistant")),
+        )
+        val env = envOk().copy(packageVisibilityRestricted = true)
+        val report = Preflight.check(script, env)
+        assertTrue(report.explain(), report.ok)
+        assertTrue(report.warningsText().contains("无法确认"))
+        assertTrue(report.warningsText().contains("包守卫"))
+        assertFalse(report.problems.any { it.contains("未安装") })
+    }
+
+    @Test
+    fun `包可见性未受限时缺失目标应用仍拦截`() {
+        val script = Script(
+            name = "s",
+            actions = listOf(Action(type = ActionType.OPEN_APP, packageName = "com.missing")),
+        )
+        val report = Preflight.check(script, envOk().copy(packageVisibilityRestricted = false))
         assertFalse(report.ok)
-        assertTrue(report.problems.any { it.contains("方向") })
-        assertTrue(report.explain().contains("预检未通过"))
+        assertTrue(report.problems.any { it.contains("未安装") })
+    }
+
+    @Test
+    fun `受限脚本方向差异与包缺失同时存在仍可回放`() {
+        // 复刻现场：竖屏录制 + 横屏运行 + 目标应用查不到，两者都只能是告警。
+        val script = Script(
+            name = "录制 11-15",
+            refWidth = 1280,
+            refHeight = 2800,
+            actions = listOf(
+                Action(type = ActionType.OPEN_APP, packageName = "com.hihonor.gameassistant"),
+                Action(type = ActionType.TAP),
+            ),
+        )
+        val env = envOk().copy(
+            screenWidth = 2800, screenHeight = 1280, packageVisibilityRestricted = true,
+        )
+        val report = Preflight.check(script, env)
+        assertTrue(report.explain(), report.ok)
+        assertEquals(2, report.warnings.size)
     }
 
     @Test
@@ -261,6 +364,31 @@ class ReplayChainTest {
         }
     }
 
+    @Test
+    fun `均匀抖动同种子可复现且能取到区间两端`() {
+        // 修 Bug（Java 17 API 在 API 26–32 崩溃）后改用 nextDouble，
+        // 需守住「确定性」与「真的均匀分布到边界」，防止退化成常量。
+        val a = JitterSampler(seed = 11L)
+        val b = JitterSampler(seed = 11L)
+        val seen = mutableSetOf<Long>()
+        repeat(4000) {
+            val v = a.uniformDeltaMs(100L, ratio = 0.10)
+            assertEquals(v, b.uniformDeltaMs(100L, ratio = 0.10))
+            seen += v
+        }
+        assertTrue("未覆盖到下界 90", 90L in seen)
+        assertTrue("未覆盖到上界 110", 110L in seen)
+    }
+
+    @Test
+    fun `极小基准与极小比例不崩溃且结果有界`() {
+        val j = JitterSampler(seed = 5L)
+        repeat(100) {
+            val v = j.uniformDeltaMs(1L, ratio = 0.001)
+            assertTrue("v=$v 越界", v in 0L..2L)
+        }
+    }
+
     // ------------------------------------------------------------ 失败归因（阶段 4）
 
     @Test
@@ -286,5 +414,59 @@ class ReplayChainTest {
     @Test
     fun `无超时上限的等待文案`() {
         assertTrue(WaitStatus("X", 1000L, 0L).render().contains("无超时上限"))
+    }
+
+    // ---- v1.2.2：系统组件包不得触发「目标应用未安装」误拦截 ----
+
+    @Test
+    fun `依赖清单排除系统组件包`() {
+        val script = Script(name = "s", actions = listOf(
+            Action(type = ActionType.OPEN_APP, packageName = "com.android.systemui"),
+            Action(type = ActionType.OPEN_APP, packageName = "com.huawei.android.launcher"),
+            Action(type = ActionType.OPEN_APP, packageName = "com.example.app"),
+        ))
+        assertEquals(listOf("com.example.app"), script.dependencies().packages)
+    }
+
+    @Test
+    fun `系统组件包名不触发未安装拦截`() {
+        val script = Script(name = "桌面试录", actions = listOf(
+            Action(type = ActionType.OPEN_APP, packageName = "com.android.systemui"),
+            Action(type = ActionType.OPEN_APP, packageName = "com.huawei.android.launcher"),
+            Action(type = ActionType.TAP),
+        ))
+        val report = Preflight.check(script, envOk())
+        assertTrue(report.explain(), report.ok)
+        assertFalse(report.problems.any { it.contains("未安装") })
+    }
+
+    @Test
+    fun `系统组件与真实未安装应用混合时只拦截真实应用`() {
+        val script = Script(name = "混合", actions = listOf(
+            Action(type = ActionType.OPEN_APP, packageName = "com.android.systemui"),
+            Action(type = ActionType.OPEN_APP, packageName = "com.missing"),
+        ))
+        val report = Preflight.check(script, envOk())
+        assertFalse(report.ok)
+        assertTrue("应拦截真实未安装应用：${report.problems}", report.problems.any { it.contains("com.missing") })
+        assertFalse("不应把系统组件包列为未安装：${report.problems}",
+            report.problems.any { it.contains("systemui") })
+    }
+
+    @Test
+    fun `极端抖动参数不产生负延时或 Long_MAX_VALUE 卡死`() {
+        // v2.9.4：exp 溢出后 toLong() 饱和成 Long.MAX_VALUE，脚本会卡在
+        // delay(Long.MAX_VALUE)；span 溢出会让 base+delta 变负。正常分布不受影响。
+        val j = JitterSampler(seed = 9L)
+        repeat(200) {
+            val a = j.intervalMs(Long.MAX_VALUE / 4, sigma = 50.0)
+            assertTrue("intervalMs 溢出：$a", a in 1L until Long.MAX_VALUE)
+            val b = j.intervalMs(500L, sigma = 1000.0)
+            assertTrue("intervalMs 溢出：$b", b in 1L until Long.MAX_VALUE)
+            val c = j.uniformDeltaMs(Long.MAX_VALUE / 2, ratio = 3.0)
+            assertTrue("uniformDeltaMs 变负：$c", c >= 0L)
+            val d = j.uniformDeltaMs(Long.MAX_VALUE, ratio = 1.0)
+            assertTrue("uniformDeltaMs 变负：$d", d >= 0L)
+        }
     }
 }

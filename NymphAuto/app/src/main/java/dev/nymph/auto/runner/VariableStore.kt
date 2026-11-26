@@ -23,10 +23,15 @@ class VariableStore(
         values[name] = value
     }
 
+    /** 删除变量的值（声明保留；"执行后删变量"的一次性变量用）。 */
+    fun clearValue(name: String) {
+        values.remove(name)
+    }
+
     @Suppress("UNCHECKED_CAST")
     fun get(name: String): Any? {
         expressions[name]?.takeIf { it.isNotEmpty() }?.let { expr ->
-            val v = runCatching { engine.eval(expr, snapshot()) }.getOrNull()
+            val v = runCatching { engine.eval(expr, live()) }.getOrNull()
             if (v != null) return v
         }
         return values[name]
@@ -56,6 +61,13 @@ class VariableStore(
         }
 
     fun snapshot(): Map<String, Any?> = values.toMap()
+
+    /**
+     * 变量表的 live 引用（非拷贝）：供表达式引擎推入/回写变量。
+     * QuickJsEngine 每次 eval 前整体推入、eval 后把 JS 侧写操作合并回本表，
+     * 故 JS 里 `vars.x = 1` 会持久保留到后续动作与条件。
+     */
+    fun live(): MutableMap<String, Any?> = values
 
     fun clear() {
         values.clear()

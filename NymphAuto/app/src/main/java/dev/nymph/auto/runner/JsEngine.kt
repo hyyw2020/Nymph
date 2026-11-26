@@ -20,7 +20,15 @@ class QuickJsEngine(
 
     override fun eval(expr: String, vars: Map<String, Any?>): Any? {
         binding.pushVars(vars)
-        return binding.eval("($expr)")
+        val r = binding.eval("($expr)")
+        // JS 侧对 vars 的写操作回写（传入可变表时生效；条件求值传入的
+        // 即 VariableStore.live()，故 JS 条件里 vars.x = 1 会持久保留）。
+        // 不可变拷贝（如 mapOf 单例）回写会抛 UnsupportedOperationException，
+        // 属正常情况（调用方没打算接收回写）——静默跳过，不炸条件求值。
+        (vars as? MutableMap<String, Any?>)?.let { m ->
+            runCatching { binding.syncVars(m) }
+        }
+        return r
     }
 
     override fun evalBool(expr: String, vars: Map<String, Any?>): Boolean {
@@ -41,13 +49,17 @@ class QuickJsEngine(
 
     override fun run(code: String, vars: MutableMap<String, Any?>): Any? {
         binding.pushVars(vars)
-        return binding.eval(code)
+        val r = binding.eval(code)
+        binding.syncVars(vars)
+        return r
     }
 
     override fun call(func: String, args: List<Any?>, vars: MutableMap<String, Any?>): Any? {
         binding.pushVars(vars)
         binding.pushGlobal("arguments", args)
-        return binding.eval("($func)(...arguments)")
+        val r = binding.eval("($func)(...arguments)")
+        binding.syncVars(vars)
+        return r
     }
 
     override fun bindGlobal(name: String, value: Any?) {
@@ -61,23 +73,44 @@ class QuickJsEngine(
     }
 
     companion object {
-        /** 注册自动精灵兼容命名空间（zdjl.*）。 */
+        /**
+         * 注册自动精灵兼容命名空间（zdjl.*）。
+         *
+         * 注意：QuickJsEngine 的 zdjl/vars 由 native prelude 提供
+         * （cpp/quickjs_jni.c 的 PRELUDE，经 __nymphCallNative 上调
+         * Kotlin 侧 [QuickJsAndroidBinding.onCall]），此处再绑定会把
+         * Kotlin 对象序列化成无意义字符串覆盖 prelude，故对 QuickJsEngine
+         * 跳过；本方法仅用于没有 native prelude 的引擎实现。
+         */
         fun installShim(engine: ExprEngine, api: ZdjlApi) {
+            if (engine is QuickJsEngine) return
             engine.bindGlobal("zdjl", api)
             engine.bindGlobal("vars", api.vars)
         }
     }
 }
 
-/** 脚本可见的原生 API（对应自动精灵 JS 约定）。 */
+/**
+ * 脚本可见的原生 API（对应自动精灵 JS 约定）。
+ *
+ * 视觉/等待类方法为 suspend：由 QuickJS 原生回调桥接到独立执行流
+ * （见 [QuickJsAndroidBinding] 的 runBlockingSync），避免阻塞脚本协程
+ * 所在的主线程；纯数据类（log/deviceInfo）同步执行。
+ */
 interface ZdjlApi {
     val vars: MutableMap<String, Any?>
-    fun check(condName: String): Boolean
+
+    /** 按动作描述（desc）查找其运行条件并求值；未找到返回 false。 */
+    suspend fun check(condName: String): Boolean
     fun log(msg: String)
-    fun toast(msg: String)
-    fun sleep(ms: Long)
-    fun findImage(b64: String): List<Pair<Int, Int>>
-    fun findText(text: String): List<Pair<Int, Int>>
+    suspend fun toast(msg: String)
+    suspend fun sleep(ms: Long)
+
+    /** 找图：命中返回 [[x, y]]，未命中返回空列表（对齐自动精灵返回 null 的假值语义）。 */
+    suspend fun findImage(b64: String): List<Pair<Int, Int>>
+
+    /** 找文字（节点文本优先）：命中返回 [[x, y]]，未命中空列表。 */
+    suspend fun findText(text: String): List<Pair<Int, Int>>
     fun deviceInfo(): Map<String, Any>
 }
 
@@ -88,6 +121,13 @@ interface QuickJsBinding {
     fun pushVar(name: String, value: Any?)
     fun pushVars(vars: Map<String, Any?>)
     fun pushGlobal(name: String, value: Any?)
+
+    /**
+     * 把 JS 侧对 vars 的写操作合并回 Kotlin 变量表（键值对逐个覆盖）。
+     * 无原生 vars 回读能力的绑定可用默认空实现。
+     */
+    fun syncVars(vars: MutableMap<String, Any?>) {}
+
     fun eval(code: String): Any?
     fun reset()
     fun dispose()
@@ -99,8 +139,20 @@ interface QuickJsBinding {
  */
 class InMemoryEngine : ExprEngine {
     override fun eval(expr: String, vars: Map<String, Any?>): Any? = SimpleExpr.eval(expr, vars)
+
+    /**
+     * 注意：SimpleExpr 返回的是数值（1.0/0.0）而非 Boolean，
+     * 曾经直接 `as? Boolean` 让降级引擎下所有数值条件恒为 false
+     * （JS 条件在无 QuickJS 设备上全部不满足）。口径与 QuickJsEngine 一致。
+     */
     override fun evalBool(expr: String, vars: Map<String, Any?>): Boolean =
-        SimpleExpr.eval(expr, vars) as? Boolean ?: false
+        when (val v = SimpleExpr.eval(expr, vars)) {
+            is Boolean -> v
+            is Number -> v.toDouble() != 0.0
+            is String -> v.isNotEmpty() && !v.equals("false", true)
+            else -> false
+        }
+
     override fun evalArray(expr: String, vars: Map<String, Any?>): List<Any?> = emptyList()
     override fun run(code: String, vars: MutableMap<String, Any?>): Any? = null
     override fun call(func: String, args: List<Any?>, vars: MutableMap<String, Any?>): Any? = null

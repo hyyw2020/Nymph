@@ -4,6 +4,7 @@ import dev.nymph.auto.core.importer.ScriptCodec
 import dev.nymph.auto.core.model.Action
 import dev.nymph.auto.core.model.ActionType
 import dev.nymph.auto.core.model.Script
+import dev.nymph.auto.core.video.WaitGate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -105,5 +106,48 @@ class ScriptStoreTest {
         assertEquals(4, nested.totalActionCount())
         store.save(nested)
         assertEquals(4, store.list()[0].steps)
+    }
+
+    @Test
+    fun `原子写失败必须抛错 不能静默报保存成功`() {
+        // 把脚本目录指向一个已存在的普通文件：mkdirs / FileOutputStream 均失败，
+        // AtomicTextFile.write 返回 false。v2.9.3 忽略该返回值仍返回 File，
+        // 上层 `runCatching { save() }.onSuccess` 会误报「已保存」，脚本实际丢失。
+        val blocker = tmp.newFile("not-a-dir")
+        val store = ScriptStore(blocker)
+        val err = runCatching { store.save(script("写失败", 1)) }.exceptionOrNull()
+        assertTrue("必须显式抛 IOException，实际：$err", err is java.io.IOException)
+        assertTrue("失败不得破坏既有文件", blocker.isFile)
+    }
+
+    @Test
+    fun `门控脚本保存后 等待条件与模板经压缩还原仍完整`() {
+        // v2.9.6：视频导入生成的「等画面出现」动作同时把模板放在
+        // action.imageData 与 condition.imageData。ScriptCompressor 会去重成
+        // assets 引用，读取时必须两处都还原，否则条件会拿 "ref:xxxx" 去找图。
+        val tpl = "iVBORw0KGgo" + "C".repeat(300)
+        val gated = Script(
+            name = "门控循环",
+            repeatCount = 0,
+            actions = listOf(
+                Action(
+                    type = ActionType.CLICK_IMAGE,
+                    imageData = tpl,
+                    waitAppear = true,
+                    condition = WaitGate.image(tpl, 80),
+                ),
+            ),
+        )
+        val store = ScriptStore(tmp.newFolder())
+        store.save(gated)
+        val loaded = requireNotNull(store.load("门控循环"))
+        val a = loaded.actions.single()
+        assertTrue(a.waitAppear)
+        val cond = requireNotNull(a.condition)
+        assertTrue(cond.repeatCheckUntilOk)
+        assertEquals(WaitGate.INFINITE, cond.repeatCheckMax)
+        assertEquals(tpl, a.imageData)
+        assertEquals(tpl, cond.imageData)
+        assertEquals(0, loaded.repeatCount)
     }
 }
