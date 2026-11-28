@@ -49,6 +49,23 @@ android {
         }
     }
 
+    // ADR-076 取帧轴构建变体：主包 a11y（无障碍取帧，产物级零投影组件）与
+    // 增强包 projection（MediaProjection 取帧，用户显式授权）。两个 flavor 注入轴
+    // 完全相同，只有取帧轴不同；模式由能力探测 + 构建变体决定，不是用户选项。
+    // a11y 保持原 applicationId（发布脚本与门禁路径不变），projection 加后缀隔离安装。
+    flavorDimensions += "frameSource"
+    productFlavors {
+        create("a11y") {
+            dimension = "frameSource"
+            // 不设 applicationIdSuffix/publication suffix：公开发布包仍是 dev.nymph.auto
+        }
+        create("projection") {
+            dimension = "frameSource"
+            applicationIdSuffix = ".projection"
+            versionNameSuffix = "-projection"
+        }
+    }
+
     buildTypes {
         release {
             // 硬性要求：不允许混淆、不允许加密。

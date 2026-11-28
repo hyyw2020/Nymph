@@ -214,16 +214,25 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE = os.path.dirname(ROOT)
 BT = "/opt/android-sdk/build-tools/36.0.0"
-APK = os.path.join(WORKSPACE, "NymphAuto-release.apk")
-SRC_ZIP = os.path.join(WORKSPACE, "NymphAuto-source-v3.1.1.zip")
+APK = os.path.join(WORKSPACE, "NymphAuto-release.apk")  # 历史旧签名包（361722d6…），已作废，不再作为发布取证目标
+SIGNED_APK = os.path.join(WORKSPACE, "NymphAuto-release-signed.apk")  # 阶段2独立 keystore 签 v2/v3 的新发布包
+SRC_ZIP = os.path.join(WORKSPACE, "NymphAuto-source-v3.1.4.zip")
+# ADR-076 / 阶段2 替换版 P0-1：默认取证目标指向本轮新签名 release 包。
+# dex/manifest/证书三者当场取自同一份 SIGNED_APK，消除「新 dex + 旧元数据」拼结论。
+# --artifact a11y：a11y unsigned 主包（收口用，无有效签名，release_eligible 恒 false）；
+# --artifact release：历史旧签名包（作废，仅审计用，release_eligible 恒 false）。
+TARGET_APK = SIGNED_APK
+A11Y_APK = os.path.join(ROOT, "app/build/outputs/apk/a11y/release/app-a11y-release-unsigned.apk")
 DEX_DIR = "/tmp/build/v300dex"
 
 # 16 KB 页对齐核验（v2.9.0）
@@ -255,7 +264,7 @@ def run(args: list[str]) -> str:
 
 
 def apk_info() -> dict:
-    badging = run([f"{BT}/aapt2", "dump", "badging", APK])
+    badging = run([f"{BT}/aapt2", "dump", "badging", TARGET_APK])
     pkg = re.search(r"package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging)
     perms = re.findall(r"uses-permission: name='([^']+)'", badging)
     abi = re.search(r"native-code: '([^']+)'", badging)
@@ -263,54 +272,79 @@ def apk_info() -> dict:
         "package": pkg.group(1) if pkg else "?",
         "versionCode": int(pkg.group(2)) if pkg else 0,
         "versionName": pkg.group(3) if pkg else "?",
-        "bytes": os.path.getsize(APK) if os.path.isfile(APK) else 0,
-        "sha256": sha256(APK) if os.path.isfile(APK) else "-",
+        "bytes": os.path.getsize(TARGET_APK) if os.path.isfile(TARGET_APK) else 0,
+        "sha256": sha256(TARGET_APK) if os.path.isfile(TARGET_APK) else "-",
         "permissions": len(perms),
         "permission_list": perms,
         "abi": abi.group(1) if abi else "?",
+        # ADR-076 同源标记：manifest 取自哪份 APK（与 dex/证书同为 TARGET_APK）。
+        "source_apk": TARGET_APK,
     }
 
 
 def signature_info() -> dict:
-    out = run([f"{BT}/apksigner", "verify", "--print-certs", "--verbose", APK])
+    out = run([f"{BT}/apksigner", "verify", "--print-certs", "--verbose", TARGET_APK])
     m = re.search(r"Signer #1 certificate SHA-256 digest: ([0-9a-f]+)", out)
     return {
         "verifies": out.lstrip().startswith("Verifies"),
         "v2": "v2 scheme (APK Signature Scheme v2): true" in out,
         "v3": "v3 scheme (APK Signature Scheme v3): true" in out,
         "cert_sha256": m.group(1) if m else "?",
+        # ADR-076 / 阶段2：证书取自哪份 APK（与 dex/manifest 同源）。
+        "source_apk": TARGET_APK,
     }
 
 
 def dex_info() -> dict:
-    dexes = sorted(glob.glob(os.path.join(DEX_DIR, "classes*.dex")))
-    if not dexes:
-        return {"classes": 0, "banned_refs": {}, "note": "未找到解压的 dex"}
-    out = run([f"{BT}/dexdump", "-f", *dexes])
+    # ADR-076 / 阶段1 同源改造：dex 从 TARGET_APK 当场解压，与 manifest/证书同源。
+    # 不再读取外部塞入的 /tmp/build/v300dex（那是拼结论的根源）。
+    tmp_dir = tempfile.mkdtemp(prefix="nymph_verify_dex_")
+    try:
+        with zipfile.ZipFile(TARGET_APK) as zf:
+            for name in zf.namelist():
+                if re.fullmatch(r"classes\d*\.dex", name):
+                    zf.extract(name, tmp_dir)
+        dexes = sorted(glob.glob(os.path.join(tmp_dir, "classes*.dex")))
+        if not dexes:
+            return {
+                "classes": 0,
+                "banned_refs": {},
+                "note": "目标 APK 未找到 classes*.dex",
+                "source_apk": TARGET_APK,
+            }
+        out = run([f"{BT}/dexdump", "-f", *dexes])
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return _dex_info_from_dump(out)
+
+
+def _dex_info_from_dump(out: str) -> dict:
     own = 0
     banned_hits: dict[str, list[str]] = {k: [] for k in BANNED}
     banned_hits["MediaCodec"] = []
-    # ADR-072 / v3.0.2：双取帧模式。MediaProjection 家族符号在源码层已做白名单隔离
-    # （仅 MediaProjectionSource / HudCaptureService 可用，见 v2943）。dex 层同步：
-    # 来自这两个白名单类的引用不计违规；其余类仍红。BANNED 元组保持 13 项不变，
-    # 以满足前序门禁的「BANNED 13 项不回退」断言——只是命中判定加白名单过滤。
-    mp_family = {
-        "MediaProjection", "VirtualDisplay", "createVirtualDisplay",
-        "MediaProjectionManager", "createScreenCaptureIntent", "getMediaProjection",
-        "ACTION_MEDIA_PROJECTION", "android/media/projection", "createScreenCapture",
-    }
-    mp_class_whitelist = ("Ldev/nymph/auto/engine/MediaProjectionSource", "Ldev/nymph/auto/service/HudCaptureService")
+    # ADR-076：主包（a11y flavor）产物级零投影。BANNED 元组保持 13 项不回退，
+    # 但不再对任何类做 MediaProjection 白名单放行——主包 dex 里出现任一投影符号即红。
+    # 投影实现仅在 projection flavor 产物中，与本门禁扫描的公开发布包无关。
+    # ADR-076 收口：这五个自有类不得出现在主包 dex，是"构建产物收口"的正向证据。
+    mp_own_classes = (
+        "Ldev/nymph/auto/engine/MediaProjectionSource",
+        "Ldev/nymph/auto/service/HudCaptureService",
+        "Ldev/nymph/auto/vision/HudPipeline",
+        "Ldev/nymph/auto/engine/FrameSourceSelector",
+        "Ldev/nymph/auto/engine/FrameMode",
+    )
+    mp_own_present: set[str] = set()
     cur = ""
     for line in io.StringIO(out):
         if "Class descriptor" in line:
             cur = line.strip()
             if "Ldev/nymph/auto" in line:
                 own += 1
+            for c in mp_own_classes:
+                if c in line:
+                    mp_own_present.add(c)
         for k in BANNED:
             if k in line and ("type" in line or "reg=" in line or "Class descriptor" in line):
-                # 白名单类里的 MediaProjection 家族引用是合法的双模式实现，不计违规。
-                if k in mp_family and any(w in cur for w in mp_class_whitelist):
-                    continue
                 banned_hits[k].append(cur[:110])
     # v2.9.2 / ADR-008：新增核心能力必须真正进 release dex，不能「写了没接线」。
     # v2.9.3：浮窗统一视觉投影 OverlayTheme 是那次核心改动，必须确实编进 release dex。
@@ -653,6 +687,11 @@ def dex_info() -> dict:
         "banned_refs": {k: len(v) for k, v in banned_hits.items()},
         "banned_detail": {k: v[:3] for k, v in banned_hits.items() if v},
         "expected_symbols": {s: (s in out) for s in expected_symbols},
+        # ADR-076：主包产物级零投影的正向证据（五个自有类一个都不在）
+        "projection_classes_present": sorted(mp_own_present),
+        "zero_projection_ok": not mp_own_present,
+        # 同源标记：dex 取自哪份 APK，与 apk_info/signature 的 TARGET_APK 一致。
+        "source_apk": TARGET_APK,
     }
 
 
@@ -1143,13 +1182,9 @@ def drag_gate() -> dict:
         "ACTION_MEDIA_PROJECTION", "android.media.projection", "android/media/projection",
         "createScreenCapture",
     )
-    # ADR-072 / v3.0.2：双取帧模式（争抢录屏权限模式为可选档之一）。
-    # MediaProjection API 从「全局禁用」改为「隔离式白名单」：仅允许存在于专用取帧模块，
-    # 其余源码仍为零。白名单外任何引用一律红——比全局禁用更严格地约束了使用范围。
-    # 默认模式仍是无障碍截图（FrameSourceSelector.mode=ACCESSIBILITY），不争抢。
-    mp_whitelist_names = {"MediaProjectionSource.kt", "HudCaptureService.kt", "FrameSourceSelector.kt"}
+    # ADR-076：主包源码（core + app/src/main）对 MP API 严格零引用；投影实现物理隔离
+    # 到 app/src/projection/ sourceSet（仅 projection flavor 编译）。主包白名单已取消。
     screen_capture_hits: list[str] = []
-    mp_whitelist_seen: set[str] = set()
     for _kt in (
         glob.glob(os.path.join(ROOT, "core/src/main/**/*.kt"), recursive=True)
         + glob.glob(os.path.join(ROOT, "app/src/main/**/*.kt"), recursive=True)
@@ -1158,28 +1193,32 @@ def drag_gate() -> dict:
         _base = os.path.basename(_kt)
         for _api in screen_capture_api_identifiers:
             if _api in _body:
-                if _base in mp_whitelist_names:
-                    mp_whitelist_seen.add(_base)
-                else:
-                    screen_capture_hits.append(_base + ":" + _api)
+                screen_capture_hits.append(_base + ":" + _api)
     a11y_cfg = open(
         os.path.join(ROOT, "app/src/main/res/xml/accessibility_service_config.xml"),
         encoding="utf-8",
     ).read()
-    # ADR-072：隔离式白名单——MP API 只允许在专用取帧模块；白名单外零引用；
-    # 白名单模块必须真实承载这些 API（防止把功能摘掉还让门禁变绿）；
-    # 默认模式必须仍是无障碍（不争抢录屏权限）。三条同时成立才算过。
-    # 取帧模式选择器与 MediaProjectionSource 同文件（FrameMode / FrameSourceSelector 定义在
-    # MediaProjectionSource.kt 内），默认模式必须为无障碍（不争抢录屏权限）。
-    selector_path = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/engine/MediaProjectionSource.kt")
-    selector_code = open(selector_path, encoding="utf-8").read() if os.path.isfile(selector_path) else ""
+    # 正向确认投影套确实隔离到 projection flavor 且未被摘掉（防止「删功能让门禁变绿」）。
+    proj_dir = os.path.join(ROOT, "app/src/projection")
+    selector_path = os.path.join(proj_dir, "java/dev/nymph/auto/engine/MediaProjectionSource.kt")
+    selector_code = code_only(selector_path) if os.path.isfile(selector_path) else ""
+    # ADR-076 / 阶段1：Manifest 检查改为结构化解析——先剥离 <!-- --> 注释，再查声明。
+    # 不再用裸字符串扫全文（那会逼人改注释措辞绕命中）；注释里出现投影字样不算声明。
+    _manifest_raw = open(
+        os.path.join(ROOT, "app/src/main/AndroidManifest.xml"), encoding="utf-8"
+    ).read()
+    _manifest_no_comment = re.sub(r"<!--.*?-->", "", _manifest_raw, flags=re.S)
     v2943_no_screen_capture_api = (
         not screen_capture_hits
-        # MP API 实际使用点在取帧源模块（白名单命中）
-        and "MediaProjectionSource.kt" in mp_whitelist_seen
-        # 宿主前台服务与模式选择器真实存在（双模式骨架未被摘掉）
-        and os.path.isfile(os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/service/HudCaptureService.kt"))
+        # 主包源码零 MP API 引用（严格，无白名单）
+        # 投影套物理隔离到 projection sourceSet（三件套齐全）
+        and os.path.isfile(selector_path)
+        and os.path.isfile(os.path.join(proj_dir, "java/dev/nymph/auto/service/HudCaptureService.kt"))
+        and os.path.isfile(os.path.join(proj_dir, "java/dev/nymph/auto/vision/HudPipeline.kt"))
         and "FrameMode.ACCESSIBILITY" in selector_code
+        # 主包 Manifest（去注释后）不含投影权限/组件（收口证据）
+        and "FOREGROUND_SERVICE_MEDIA_PROJECTION" not in _manifest_no_comment
+        and "HudCaptureService" not in _manifest_no_comment
         and "android:canTakeScreenshot=\"true\"" in a11y_cfg
         and "android:canRequestTouchExplorationMode=\"false\"" in a11y_cfg
     )
@@ -1204,10 +1243,8 @@ def drag_gate() -> dict:
         _norm = os.path.normpath(_kt)
         if os.path.normpath(legacy_screenshot_dir) in _norm:
             continue  # legacy 目录内允许（唯一出口）
-        # ADR-072：MediaProjection 取帧源用 ImageReader.newInstance 接收虚拟显示帧，
-        # 属第二种合法取帧模式（用户显式选择），与无障碍截图出口并列。白名单放行。
-        if os.path.basename(_kt) == "MediaProjectionSource.kt":
-            continue
+        # ADR-076：主包源码零 ImageReader/PixelCopy/takeScreenshot 取屏调用；
+        # MediaProjectionSource（用 ImageReader）已隔离到 projection sourceSet，不在此扫描范围。
         _body = _string_literal.sub('""', code_only(_kt))
         for _api in _take_capture_call:
             if _api in _body:
@@ -2295,6 +2332,9 @@ def drag_gate() -> dict:
         "v2941_data_integrity_hardening": v2941_data_integrity_hardening,
         "v2942_snapshot_and_coord_wired": v2942_snapshot_and_coord_wired,
         "v2943_no_screen_capture_api": v2943_no_screen_capture_api,
+        # ADR-076：主包源码级零投影（三件套隔离到 projection sourceSet + Manifest 去声明）。
+        # 产物级零投影由 base_ok 里的 dex.zero_projection_ok 单独强制（dex 不在本函数作用域）。
+        "v3076_projection_excluded": v2943_no_screen_capture_api,
         "v2944_node_fallback_wired": v2944_node_fallback_wired,
         "v2945_stability_wired": v2945_stability_wired,
         "v2946_stability_wired": v2946_stability_wired,
@@ -2469,22 +2509,62 @@ def wording_info() -> dict:
 
 
 def main() -> int:
+    global TARGET_APK
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
     # v3.0.0 门禁分级：full=发布硬门槛（全部 61+ 项，CI 默认）；
     # fast=快路径轻量子集（本地开发提速），只保三条红线。
     ap.add_argument("--mode", choices=("full", "fast"), default="full")
+    # ADR-076 / 阶段2 替换版 P0-1：不带参数时默认指向本轮新签名 release 包，
+    # 门禁对该包当场同源复跑（dex/manifest/证书/elf 取自同一份）。
+    # signed=本轮独立 keystore 签 v2/v3 的正式包（默认）；
+    # a11y=a11y unsigned 主包（收口用，无有效签名）；
+    # release=历史旧签名包（作废，仅审计用）。
+    # release_eligible 由「目标 APK 是否过同源门禁 + 有效签名 + 零投影 + 版本正确」决定，
+    # 不再与 artifact 名硬绑定。
+    ap.add_argument(
+        "--artifact",
+        choices=("signed", "a11y", "release"),
+        default="signed",
+        help="门禁取证目标（默认 signed 本轮新签名包）：signed=独立 keystore 签 v2/v3 正式包；a11y=unsigned 主包；release=历史旧包（审计）",
+    )
     a = ap.parse_args()
+    TARGET_APK = {"signed": SIGNED_APK, "a11y": A11Y_APK, "release": APK}[a.artifact]
     data = {
         "apk": apk_info(),
         "signature": signature_info(),
         "dex": dex_info(),
         "tests": test_info(),
         "source": source_info(),
-        "elf_alignment": elf.check(APK),
+        "elf_alignment": elf.check(TARGET_APK),
         "drag": drag_gate(),
         "wording": wording_info(),
     }
+    # ADR-076 / 阶段2 替换版 P0-1：发布链资格结构化字段。
+    # - artifact_mode 明示本次取证目标；
+    # - release_eligible = 目标 APK 通过「同源门禁」= 三向 source_apk 一致
+    #   （dex/manifest/证书同一份，排除拼结论）+ 零投影红线 + 签名 v2/v3 有效
+    #   + 无投影权限 + 版本正确，全部成立才 True。
+    #   不再与 artifact 名绑定：unsigned(a11y) / 含投影 / 拼结论一律 False。
+    same_source = (
+        data["apk"].get("source_apk") == TARGET_APK
+        and data["signature"].get("source_apk") == TARGET_APK
+        and data["dex"].get("source_apk") == TARGET_APK
+    )
+    data["artifact_mode"] = a.artifact
+    data["source_apk"] = TARGET_APK
+    data["same_source"] = same_source
+    data["signature_gate_mode"] = "enforced"
+    data["release_eligible"] = (
+        same_source
+        and bool(data["signature"].get("verifies"))
+        and bool(data["signature"].get("v2"))
+        and bool(data["signature"].get("v3"))
+        and bool(data["dex"].get("zero_projection_ok"))
+        and "FOREGROUND_SERVICE_MEDIA_PROJECTION" not in data["apk"].get("permission_list", [])
+        and data["apk"].get("versionName") == "3.1.4"
+        and data["apk"].get("versionCode") == 78
+    )
     if a.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
@@ -2492,6 +2572,9 @@ def main() -> int:
         data[k] for k in ("apk", "signature", "dex", "tests", "source", "elf_alignment")
     )
     print(f"| 核对项 | 实测值 |\n|---|---|")
+    print(f"| 取证目标(同源) | `{os.path.relpath(TARGET_APK, WORKSPACE)}`（dex/manifest/证书/elf 同源） |")
+    print(f"| 三向同源一致 | same_source={str(data['same_source']).lower()}（apk/signature/dex 的 source_apk 均为取证目标） |")
+    print(f"| 产物模式 / 发布资格 | artifact_mode={data['artifact_mode']} · release_eligible={str(data['release_eligible']).lower()} · 签名红线={data['signature_gate_mode']} |")
     print(f"| 版本 | {apk['versionName']} (versionCode {apk['versionCode']})，包名 {apk['package']} |")
     print(f"| Release APK | {apk['bytes']:,} 字节（{apk['bytes']/1024/1024:.2f} MB） |")
     print(f"| APK SHA-256 | `{apk['sha256']}` |")
@@ -2558,11 +2641,26 @@ def main() -> int:
     if elfd.get("third_party_unaligned"):
         print(f"| ⚠ 第三方预编译 so 未对齐（本工程 CMake 不可控，明确列出） | "
               f"{', '.join(elfd['third_party_unaligned'])} |")
-    # 签名 / 单测 / 禁用 API 是两种模式共同的基础红线。
+    # ADR-076 / 阶段1：签名红线只对 release（公开发布包）强制；
+    # a11y 产物收口门禁目标是 unsigned 新主包（阶段1 明确不签名，签名属阶段2），
+    # 签名项在此模式下不适用，但零投影 / manifest / 禁用 API / 单测红线一律不放宽。
+    sig_ok = sig["verifies"] and sig["v2"] and sig["v3"]
+    if a.artifact == "a11y":
+        sig_gate = True  # unsigned 产物：签名待办（阶段2），不作为收口门禁失败项
+    else:
+        sig_gate = sig_ok
     base_ok = (
-        sig["verifies"] and sig["v2"] and sig["v3"]
+        sig_gate
         and t["cases"] > 0 and t["failed"] == 0
         and all(v == 0 for v in dex.get("banned_refs", {"x": -1}).values())
+        # ADR-076：主包零投影是架构红线，源码级 + 产物级双证据，fast/full 都强制。
+        and bool(g.get("v3076_projection_excluded"))
+        and bool(dex.get("zero_projection_ok"))
+        # ADR-076：同源产物 manifest 必须无投影权限（a11y 模式强制；release 旧包天然豁免）。
+        and (
+            a.artifact != "a11y"
+            or "FOREGROUND_SERVICE_MEDIA_PROJECTION" not in apk.get("permission_list", [])
+        )
     )
     if a.mode == "fast":
         # fast 快路径子集：三条红线（坐标单一换算 / 不回退截图猜 / 不静默空转）
@@ -2570,16 +2668,16 @@ def main() -> int:
         # ADR-068：截图取证链隔离门禁（新链零取屏 + 单一出口）属架构红线，两种模式都查。
         # 不检查：61 项取证链静态门禁、表述门禁、elf 对齐、全部 dex 符号。
         ok = (
-            apk["versionName"] == "3.1.1" and apk["versionCode"] == 75
+            apk["versionName"] == "3.1.4" and apk["versionCode"] == 78
             and base_ok
             and bool(g.get("v300_fast_path_wired"))
             and bool(g.get("v3000_screenshot_quarantined"))
             and bool(g.get("v3001_feature_capture_wired"))
         )
     else:
-        # full：发布硬门槛，逐字保留原有全部条件（仅版本号随 3.0.0 更新）。
+        # full：发布硬门槛，逐字保留原有全部条件（仅版本号随版本更新）。
         ok = (
-            apk["versionName"] == "3.1.1" and apk["versionCode"] == 75
+            apk["versionName"] == "3.1.4" and apk["versionCode"] == 78
             and base_ok
             and data["drag"]["ok"]
             # v2.9.2 / ADR-008：新增 core 能力必须真的编进 release dex
@@ -2589,7 +2687,14 @@ def main() -> int:
             # v2.9.16：表述规范化门禁纳入硬门槛，任何命中即判 FAIL
             and data["wording"]["ok"]
         )
-    print("\n结论:", "PASS ✅" if ok else "FAIL ❌（请检查上表）")
+    print(f"\n结论（mode={a.mode} / artifact={a.artifact} / release_eligible={str(data['release_eligible']).lower()}）:",
+          "PASS ✅" if ok else "FAIL ❌（请检查上表）")
+    # ADR-076 / 阶段2 替换版：release_eligible 由同源门禁结果决定，不再恒 false。
+    # unsigned / 含投影 / 拼结论仍为 false，发布脚本据此显式拒绝。
+    if ok and data["release_eligible"]:
+        print("说明: 目标 APK 通过同源门禁（三向同源一致 + 零投影 + 签名 v2/v3 有效 + 版本正确），release_eligible=true，可进入发布链。")
+    elif ok and not data["release_eligible"]:
+        print("说明: 收口门禁 PASS，但 release_eligible=false（unsigned / 含投影 / 拼结论 / 版本不符），不可进入发布链。")
     return 0 if ok else 1
 
 

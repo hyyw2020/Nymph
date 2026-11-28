@@ -23,11 +23,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!--
-      争抢录屏权限取帧模式（HudCaptureService）：Android 14+ 用 MediaProjection
-      必须以前台服务运行并声明此权限。该模式为用户显式选择的增强选项，默认仍走
-      无障碍截图（不争抢）。权限本身不申请网络，不影响零 INTERNET 契约。
+      ADR-076：主包取帧仅无障碍 takeScreenshot（不创建录屏会话）。
+      投影取帧所需的前台服务类型权限与 HudCaptureService 只在 projection
+      flavor 的 AndroidManifest.xml 中声明，主包产物不含投影组件与权限。
     -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -105,15 +104,9 @@
         </service>
 
         <!--
-          HUD 取帧服务（争抢录屏权限模式，用户显式选择时启用）。
-          仅用于 MediaProjection 取帧：Android 14+ 要求 MediaProjection 以前台服务运行，
-          foregroundServiceType=mediaProjection。默认不启动，仍走无障碍截图（不争抢）。
-          零网络、无导出、不可被外部 App 绑定。
+          ADR-076：HudCaptureService（MediaProjection 取帧）已移出主包，
+          仅存在于 projection flavor。主包取帧只走无障碍 takeScreenshot。
         -->
-        <service
-            android:name=".service.HudCaptureService"
-            android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
 
         <!--
           录制编排服务（前台服务 specialUse）。

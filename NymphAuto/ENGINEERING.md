@@ -1430,14 +1430,17 @@ collapsedBall → attachDrag → service.onDragAbsolute
 
 ### ADR-072 离线视觉栈：ncnn + OpenCV vendored + 双取帧模式 + 三支路级联（v3.0.1 / 骨架落地）
 - **状态**：已接受并入 v3.0.1（未发布）。源于用户完整离线方案与明确选择「引入 ncnn+OpenCV，争抢/不争抢录屏权限两种模式都做」。
+- **现行口径（以 ADR-076 为准）**：本条"两种模式都做"是 v3.0.1 的历史决策，已被 ADR-076 的「两轴正交 + 构建变体」取代——模式不再是用户选项，主包产物不含投影套，投影仅存于增强 flavor。此行保留仅作历史记录，不代表当前契约。
 - **前提纠偏（核实为真）**：① NNAPI 自 Android 15 废弃，`NnApiDelegate`/`GpuDelegate` 在 CompiledModel API 无对应；② Play 服务版 LiteRT 依赖 GMS、破坏离线与国内可用性，bundled 坐标是 `com.google.ai.edge.litert:litert:2.3.0`（本路线不用，选 ncnn）；③ 加速预算按 CPU 4 线程 + GPU 回退，NPU 不写进预算。
 - **决策 ①（vendor 而非 Gradle 依赖）**：ncnn `20261020` Android Vulkan **shared** 版 `libncnn.so`（10.5MB，BSD-3-Clause）、OpenCV `5.1.0` `libopencv_java5.so`（32MB，Apache-2.0）、NDK r27 `libc++_shared.so` 全部 vendor 到 `jniLibs/arm64-v8a`，逐项 SHA256 记入 `third_party/VENDORED.md`。三个 so 的 ELF LOAD 段对齐均 `0x4000`（16KB）实测通过。选 shared 而非 static 是因静态版要链整套 glslang/SPIRV，链接链长且与 NDK 版本耦合。github.com 直连超时，经 `gh.monlor.com` 镜像下载后回源核对官方 release SHA256 一致。
 - **决策 ②（OpenCV Java API 裁剪）**：只保留 `org/opencv` 的 172 个纯 API 类（core/imgproc/dnn/utils/android.Utils），删除依赖 `org.opencv.R` 的相机预览子系统（取帧不用相机）。so 加载由 `NcnnNative.loadLibraries()` 按 `libc++_shared → ncnn → ncnn-jni → opencv_java5` 顺序完成，不依赖 `OpenCVLoader.initAsync()`。
 - **决策 ③（三支路级联纯函数真源）**：core `HudCascade`（无 Android/native 依赖）——S0 场景门禁、S2b 条件频域门控（IMU 只做门控不做运动补偿 + PNR≥2.0/残差≤0.35 双校验，挡六边形地砖多峰与遮挡破坏相位）、S5 融合 `S=0.4·S_edge+0.4·S_model+0.2·S_topo`（缺支路权重重归一化、fail-closed）、三帧一致 + 一阶低通、S6 点击前校验。11 项 `HudCascadeTest` 锁死语义。
 - **决策 ④（ncnn JNI 桥）**：`ncnn_jni.cpp` 封装 Net/Extractor，CMake 用 IMPORTED 目标链 `libncnn.so`（IMPORTED_NO_SONAME，不重复打包）。单线程 executor 独占 Net、buffer 复用、模型缺失/加载失败 fail-closed 降级纯 CV。验证：`libncnn-jni.so` 只依赖 `libncnn.so`+系统库、16KB 对齐、4 个 JNI 符号正确导出。
 - **决策 ⑤（双取帧模式并存）**：`MediaProjectionSource`（争抢录屏权限，ImageReader 最新帧、WindowMetrics 真实 bounds、Android 14+ 每次授权）与既有 `AccessibilityScreenshotSource`（默认、不争抢）实现同一 `ScreenSource` 接口；`FrameSourceSelector` 按选择+授权态解析，过期自动降级无障碍。新增 `HudCaptureService`（FGS type=mediaProjection，`FOREGROUND_SERVICE_MEDIA_PROJECTION` 权限）。双模式零 INTERNET、不导出、不可外部绑定。
+  - **现行口径（ADR-076）**：上述并存是 v3.0.1 骨架的历史形态。当前主包按取帧轴只保留无障碍源，投影三件套与选择器移出主包产物、仅存增强 flavor；`ScreenSource` 在契约层重述为 `FrameSource`（统一 `Frame` + 错误码），不改运行链调用语义。
 - **决策 ⑥（AGP 保持 8.13.2）**：AGP 9.5.1 虽为最新 stable，但要求 compileSdk 37 + Gradle 9.6.0 + NDK 28，本地 SDK 封顶 36 / Gradle 9.3.0 / NDK r27，不具备升级条件；为可构建性保持 8.13.2，ncnn/OpenCV 仍取各自最新 stable。
 - **决策 ⑦（门禁从全局禁用重定义为隔离式白名单）**：历史门禁把 MediaProjection 家族列为"零引用"BANNED 13 项 + 源码 v2943 全局禁用，与本轮"争抢录屏权限模式"直接冲突。不删门禁掩盖，改为隔离式：源码层 MP API 仅允许 `MediaProjectionSource.kt`/`HudCaptureService.kt`（其余仍为零），并正向锁定白名单模块存在、`FrameMode.ACCESSIBILITY` 为默认、`canTakeScreenshot=true`；dex 层 MP 家族按 Class descriptor 白名单过滤（BANNED 仍 13 项不回退，满足前序断言）；截图隔离门禁 v3000 对 `MediaProjectionSource.kt` 的 `ImageReader.newInstance` 白名单放行。这是更严格的重定义（约束使用范围），非放宽。
+  - **现行口径（ADR-076）**：白名单是双模式共存期间的过渡机制。主包收口后，主包侧恢复 `android/media/projection` 严格零引用、五个投影自有类不进产物；白名单仅对增强 flavor 生效，不再作为主包"零抢录屏"的放行依据。
 - **构建注意**：vendored 172 个 OpenCV 类 + native 栈使 release lint（`lintVitalAnalyzeRelease`）内存峰值过高、Gradle daemon 反复崩溃；关闭 `checkReleaseBuilds`（静态分析由 `tools/verify_release.py` 承担），`gradle.properties` 堆升至 8g。产物正确性由 989 项单测 + fast 门禁 + dex 符号 + 页对齐四重核验保证。
 - **验证**：`HudCascadeTest` 11 项全绿；全工程单测 989 项 0 失败（较 ADR-071 的 978 增 11）；`:app:compileDebugKotlin` / `:app:externalNativeBuildDebug` / `:app:assembleRelease` 均 BUILD SUCCESSFUL（libncnn-jni.so 实产出、4 个 JNI 符号正确导出、16KB 对齐）；v3.0.2 签名 v2/v3 同钥 `a0e36d2a…2140`；fast 门禁 PASS；aapt2 确认无 INTERNET/ACCESS_NETWORK_STATE；dex 七大新符号全部编入。
 - **诚实边界（分阶段）**：本轮交付 vendored SDK + JNI 桥 + core 判定 + 级联骨架 + 双取帧源，**尚未接入运行时主链**：`HudPipeline` 的 S3 闭合梯度环/双竖线签名、S6 二次取帧校验、crop96、标定页模板与 ncnn 模型文件均为骨架/占位（无标定数据与模型时 fail-closed 降级纯 CV，不伪造坐标）。无真机——MediaProjection 授权流程、黑屏 ROM 兼容、模型 INT8 精度、频域在重复纹理场景的表现未实测。产品定位锁定无障碍辅助/录制回放/自测自动化，不做自动瞄准/压枪/开火。
@@ -1468,6 +1471,32 @@ collapsedBall → attachDrag → service.onDragAbsolute
 - **确认 3（裁决 4 互斥标志存哪与生命周期）**：编辑态相机球与运行态状态球的互斥标志存 `FloatBall` 实例字段 `mode`（enum `EDIT_CAMERA` / `RUN_STATUS`），**仅内存态、不持久化、不进 Script**；进入编辑态建档模式时置 `EDIT_CAMERA` 并屏蔽 `onToggle/onStop` 启停回调，退出（建档落盘或取消）立即复位 `RUN_STATUS` 并恢复启停回调。球点击在 `EDIT_CAMERA` 下只调 `grabFrame()`，在 `RUN_STATUS` 下只走原启停逻辑，两条回调互斥不复用；不得泄漏到运行态导致球无法启停。
 - **门禁分栏（不写「三条均有测试」）**：① 运行时可测（JVM）：`supported/enabled` 逻辑、m 特征少一个不 fire（`ConjunctionRuntimeIntegrationTest`）；② 静态扫描：运行链 canvas 零引用（`RuntimeCanvasZeroReferenceTest`）、无只读分支（源码门禁）；③ 真机未验证：界面确实不弹只读、命中率 / NCC 精度。**JVM 证逻辑不证界面**，如实标注。
 - **其余裁决**：raw/extra 袋本轮不实现、标「方案待裁」，绝不改 `ignoreUnknownKeys`；悬浮面板 `FloatingEditorLayout` 契约与两条测试保留；D12 `VideoImportDialog` 移出删除项；N4 仅 UI 接线不动 `compileToActions`；执行关系灰标「后续」、默认按序 + waitMs；N7/N8 保留不动。
+
+### ADR-076 取帧契约重述：两轴正交 + 一帧 + 一道闸，模式归构建变体（契约单一真源）
+
+- **地位**：本 ADR 是「取帧 / 注入 / 模式」口径的**唯一真源**；README 与其它文档只引用、不重新定义。审计证据见 `CONTRACT_AUDIT.md`。ADR-072 的决策⑤「双取帧模式并存」与状态行的「两种模式都做」是 v3.0.1 的历史决策记录，不回改历史，但**当前有效性以本 ADR 为准**。
+- **源头作废**：口述承诺「完全在任何情况下都不会依赖录屏权限」**作废**——它是绝对承诺，且经全库检索并非任何文档原句（只存在于对话）。删除，不改写成"任何"变体；改为下列能力声明。
+
+- **骨架（两轴正交，不压成一条链，不用布尔 mode 描述二维矩阵）**：
+  - **取帧轴 FrameSource**：投影（MediaProjection）/ 无障碍单帧（`takeScreenshot`，API 30+）/ 无取帧（节点树 · 窗口事件 · 预置静态图）。
+  - **注入轴 GestureSink**：无障碍 `dispatchGesture` / Shizuku·ADB / 仅提示不注入。
+  - 历史上被叫作「两种模式」的两条链，在注入轴上完全相同，**只有取帧轴不同**；因此"模式"不是用户选项，而是**能力探测结果 + 构建变体**。
+- **一帧**：统一 `Frame(frameId, ts, w/h, density, rotation, insets, secure, source, trusted)`。下游匹配、NCC、落点、注入不认后端，只认错误码 `THROTTLED / SECURE / NO_A11Y / NO_CONSENT / TIMEOUT`。
+- **一道闸 fail-closed**：「截不到」与「截到了但没匹配」必须分开；前者本轮不派发任何点击、不沿用旧帧、不进落点计算。
+
+- **打架处的统一裁决**：
+  1. 「绝不回退 MediaProjection」与「降级到 MediaProjection」边界不同：主包（无障碍 flavor）只许降到「无取帧 / 仅提示」；增强包须用户显式授权才切投影；运行时不静默跨构建边界。
+  2. 「每轮强制新帧·多规则共享」与「帧到达驱动 peekLatest」不是二选一：一个观测轮 = 一个通过帧龄门控的可信帧；pull 由 ticker 取、push 由到达触发；轮内 N 条规则共享同帧。投影缓冲的"最新帧"也必须带帧龄，注入后等新帧再判定，禁用裸 `peekLatestFrame`（会拿到点击前画面）。
+  3. 降级链只在取帧轴，注入轴独立；「纯坐标盲点」不是安全兜底——不看屏还继续注入是最危险状态，最低档应是仅提示。
+  4. 「不声明 / 不编译 / 不加载」三层分开：`tools:node="remove"` 只改合并 Manifest，挡不住运行时调 API；需 flavor 拆 sourceSet + CI 扫字节码证明产物里没有；不声称"MP 类不会被类加载器初始化"这类过度措辞。移除 `INTERNET` 是离线契约，与录屏无关，不作证据。
+  5. 不编造官方错误码：`TakeScreenshotCallback` 只有 `INTERNAL_ERROR / NO_ACCESSIBILITY_ACCESS / INTERVAL_TIME_SHORT / INVALID_DISPLAY / INVALID_WINDOW` 五个失败码，没有 `SecureWindow`；`FLAG_SECURE` 表现为黑/空帧或失败，按 `trusted=false` 处理，不依赖码名。
+  6. 平台结论分「已落地」与「需实测」：API 30 门槛、Android 14+ 每会话重授权、Android 16 的 `accessibilityDataSensitive` 与非 `isAccessibilityTool` 拒读/拦注入是硬约束；Android 17 高级保护范围与豁免以目标机型实测定稿，不写死单一来源结论。
+
+- **共识保留**：单飞锁 + 最小间隔 + 超时 + `HardwareBuffer` 在 `try/finally` 释放；一轮只取一帧；脚本记 `captureSource`/分辨率/rotation/insets/坐标语义，跨源重建 `globalFingerprint`，NCC 基线不复用；`CapabilityMatrix` 保存时前置校验；统一 `FailureReason` 进运行报告；看门狗双心跳（引擎 beat + 取帧成功时间）；UI 开场不做二选一，状态条写「取帧：无障碍（受限：安全界面不可用）」，锁后端放高级设置。
+- **避坑**：不用布尔 `mode` 描述二维矩阵；不把「不录屏」写成「不取屏 / 零截图」（`takeScreenshot` 仍是系统截屏）；不让运行时静默跨构建边界降级；不沿用旧帧、不把黑屏当未命中；不吃裸 px、不吃裸最新缓冲帧；不「抓到就静默落盘」（黑图进基线则 NCC 全盘皆输，先内存暂存、确认可信再写）；不把单一来源平台行为写进硬契约；不让用户替架构做选择。
+
+- **构建产物收口（本轮代码边界）**：主包产物级不含投影组件——投影三件套（`MediaProjectionSource` / `HudCaptureService` / `HudPipeline`）与 `FrameSourceSelector` / `FrameMode` 移出主包 sourceSet，主包 Manifest 去 `mediaProjection` 组件/类型声明，门禁主包侧严格禁用 `android/media/projection`；增强 flavor 再按 FrameSource 契约实现。边界外一律不碰：不把 `HudPipeline` 接进 `runSceneDriven`；不做 push / `peekLatestFrame`；不改每轮一帧时序；不动 NCC 基线重标定 / `captureSource` 迁移 / 双心跳 / 帧龄门控。
+- **验收**：文档层（无等价绝对承诺、本 ADR 为真源、README 只引用）+ CI/产物层（主包 dex 中五个投影自有类与 `android/media/projection` 引用全为 0）同时成立，顺序文档先行、CI 在后。真机复测只盯三件：`FLAG_SECURE` 黑屏、实际节流间隔、无障碍被回收后的恢复路径（本环境无真机，标为待验证）。
 
 
 ## 二、路线图（ROADMAP）

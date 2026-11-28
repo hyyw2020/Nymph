@@ -19,7 +19,10 @@ import java.util.Locale
  *  2. NodeOnlySource（由 NodeFinder 承担）：完全不依赖截图的识别通道
  *  3. RootScreenSource / AdbScreenSource（可选组件，用户手动启用）
  *
- * 全工程**没有任何 MediaProjection / ACTION_MEDIA_PROJECTION 引用**。
+ * 能力声明（ADR-076）：主包源码与产物**没有任何投影取帧 API 引用**——取帧只用
+ * 无障碍 takeScreenshot（API 30+，属系统截屏但不创建录屏会话）。
+ * 投影取帧实现仅在 projection flavor（app/src/projection）中，不进主包产物；
+ * 模式由能力探测 + 构建变体决定，不是用户选项，运行时不静默跨构建边界降级。
  */
 interface ScreenSource {
     /** 当前是否可用。 */

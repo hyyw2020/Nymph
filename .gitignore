@@ -19,3 +19,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Native build cache / prebuilt binaries (not versioned)
+.cxx/
+jniLibs/
+*.so

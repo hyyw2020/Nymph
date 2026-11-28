@@ -817,9 +817,14 @@ fun SettingsScreen(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             InfoRow(
                 icon = Icons.Filled.PlayArrow,
-                title = "截图通道",
-                subtitle = if (state.sdk >= 30) "无障碍 takeScreenshot，不占用系统录屏"
-                else "系统低于 Android 11，仅节点/文字场景可用",
+                title = "取帧",
+                // 能力声明而非绝对承诺：说明当前取帧后端与其受限边界（ADR-076）。
+                // takeScreenshot 仍是系统截屏，只是不创建录屏会话、不与录屏争权限。
+                subtitle = if (state.sdk >= 30) {
+                    "无障碍（受限：安全界面不可用）"
+                } else {
+                    "系统低于 Android 11，仅节点/文字场景可用"
+                },
                 tone = if (state.sdk >= 30) Tone.OK else Tone.WARN,
                 statusText = if (state.sdk >= 30) "可用" else "不可用",
             )

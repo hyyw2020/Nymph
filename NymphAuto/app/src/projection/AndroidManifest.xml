@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ADR-076 / projection flavor 专属清单。
+  仅增强包（projection flavor）声明 MediaProjection 取帧所需的权限与前台服务；
+  主包（a11y flavor）的 AndroidManifest.xml 不含这些，产物级零投影组件。
+  零网络、无导出、不可被外部 App 绑定，默认模式仍为无障碍截图。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <application>
+        <!--
+          HUD 取帧服务（争抢录屏权限模式，用户显式选择时启用）。
+          Android 14+ 要求 MediaProjection 以前台服务运行。默认不启动。
+        -->
+        <service
+            android:name="dev.nymph.auto.service.HudCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+    </application>
+</manifest>

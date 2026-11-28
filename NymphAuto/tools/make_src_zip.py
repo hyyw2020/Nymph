@@ -7,17 +7,27 @@
 - jniLibs、*.so（原生库二进制）
 - 任何 .apk/.jks/.keystore/.p12 及含 token/凭据的文件
 """
-import os, zipfile
+import os, re, zipfile
 
 ROOT = '/workspace/NymphAuto'
-OUT = '/workspace/NymphAuto-source-v3.0.0.zip'
+# 输出名随 build.gradle.kts 的 versionName 自动生成，避免与发版版本错位。
+_ver = re.search(r'versionName\s*=\s*"([^"]+)"',
+                 open(os.path.join(ROOT, 'app', 'build.gradle.kts'), encoding='utf-8').read())
+OUT = f'/workspace/NymphAuto-source-v{_ver.group(1) if _ver else "0"}.zip'
 
+# .cxx（CMake/NDK 构建缓存）属构建产物，与 build/ .gradle/ 同性质，不得进源码包。
+# ADR-076 / 阶段2 P0-4：__pycache__ 为 Python 字节码缓存，与 build/ 同性质，排除。
 SKIP_DIRS = {'.git', 'build', '.gradle', '.kotlin', '.idea', 'node_modules',
-             'jniLibs', 'models', '.codebuddy'}
+             'jniLibs', 'models', '.codebuddy', '.cxx', '__pycache__'}
 SKIP_EXT = {'.apk', '.jks', '.keystore', '.p12', '.pfx', '.so', '.onnx',
             '.bin', '.zip', '.idsig', '.class'}
 SENSITIVE_NAMES = ('gitee_token', 'github_token', 'sign_', 'sign_env',
                    'git-credentials', 'credentials', 'token')
+# ADR-076 / 阶段2 P0-4：交付清单随包同步；从 /workspace 按原名纳入包内 docs/。
+EXTRA_DOCS = [
+    '/workspace/v3.1.4_取帧契约收口_交付清单.md',
+    '/workspace/NymphAuto-stage1_产物收口交付清单.md',
+]
 
 def keep(full: str, name: str) -> bool:
     if name in SENSITIVE_NAMES or any(s in name for s in SENSITIVE_NAMES):
@@ -25,10 +35,11 @@ def keep(full: str, name: str) -> bool:
     ext = os.path.splitext(name)[1].lower()
     if ext in SKIP_EXT:
         return False
-    # 允许源码 / 文档 / 配置类
+    # 允许源码 / 文档 / 配置类；.py 为门禁脚本（verify_release/check_wording/check_elf_alignment），
+    # 阶段2 起必须随源码包同步，否则包内门禁仍是旧版（P0-4）。
     return ext in {'.kt', '.kts', '.java', '.md', '.txt', '.json', '.xml',
                    '.gradle', '.pro', '.cfg', '.yaml', '.yml', '.toml',
-                   '.png', '.jpg', '.svg', '.webp', '.html', '.css', '.js'}
+                   '.png', '.jpg', '.svg', '.webp', '.html', '.css', '.js', '.py', '.sh'}
 
 files = []
 for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -43,10 +54,15 @@ for dirpath, dirnames, filenames in os.walk(ROOT):
             files.append(os.path.join(dirpath, fn))
 
 files.sort()
+# 交付清单按原名纳入包内 docs/，不改动工作区源文件；缺失则跳过并记录，不虚指。
+extra = [(p, 'NymphAuto/docs/' + os.path.basename(p))
+         for p in EXTRA_DOCS if os.path.isfile(p)]
 with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED) as z:
     for f in files:
         rel = os.path.relpath(f, ROOT)
         z.write(f, 'NymphAuto/' + rel)
+    for src, arc in extra:
+        z.write(src, arc)
 
 with zipfile.ZipFile(OUT) as z:
     ns = [n for n in z.namelist() if not n.endswith('/')]
