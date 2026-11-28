@@ -29,6 +29,8 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -127,6 +129,12 @@ fun SceneCanvasEditorDialog(
     // N5 整图门：从脚本级字段读入，本页可改，保存时写回 Script（不进 canvas、不进运行链之外）
     var workMethod by remember { mutableStateOf(globalMethod) }
     var workSimilarity by remember { mutableStateOf(globalVerifySimilarity) }
+    // v3.2.0 可嵌套组合：关闭=老扁平门控（logicTree=null）；开启=两层分组。
+    // 分组状态独立于 canvas 保存，切换时由 rebuildLogicTree() 编成 LogicGroup 写回 canvas。
+    var nestedEnabled by remember { mutableStateOf(initial?.logicTree != null) }
+    var splitAt by remember { mutableIntStateOf(1) }   // 前 splitAt 个特征为 A 组，其余为 B 组
+    var groupACombine by remember { mutableStateOf(Combine.ALL) }
+    var groupBCombine by remember { mutableStateOf(Combine.ALL) }
     // 保存门槛：至少抓到画面 + 1 个点击坐标 + 1 个识别特征；缺项时给出明确提示。
     val canSave = canvas.hasBackground() && canvas.points.isNotEmpty() && canvas.features.isNotEmpty()
 
@@ -242,6 +250,33 @@ fun SceneCanvasEditorDialog(
         canvas = canvas.copy(features = updated)
     }
 
+    /** v3.2.0：把「A 组 / B 组 + 外层 combine」编成两层 LogicGroup 写回 canvas。 */
+    fun rebuildLogicTree() {
+        val size = canvas.features.size
+        if (!nestedEnabled || size < 2) {
+            canvas = canvas.copy(logicTree = null)
+            return
+        }
+        val cut = splitAt.coerceIn(1, size - 1)
+        fun group(ids: List<String>, combine: Combine) =
+            SceneCanvas.LogicGroup(
+                id = "g" + UUID.randomUUID().toString().take(6),
+                combine = combine, minCount = 1,
+                children = ids.map { SceneCanvas.LogicGroup.LogicTerm(featureId = it) },
+            )
+        val ids = canvas.features.map { it.id }
+        val a = group(ids.take(cut), groupACombine)
+        val b = group(ids.drop(cut), groupBCombine)
+        val root = SceneCanvas.LogicGroup(
+            id = "root", combine = canvas.combine, minCount = canvas.minCount,
+            children = listOf(
+                SceneCanvas.LogicGroup.LogicTerm(group = a),
+                SceneCanvas.LogicGroup.LogicTerm(group = b),
+            ),
+        )
+        canvas = canvas.copy(logicTree = root)
+    }
+
     fun addFeature() {
         if (!canvas.hasBackground()) {
             message = "请先抓取画布底图，再在图上框特征。"
@@ -262,6 +297,7 @@ fun SceneCanvasEditorDialog(
         selectedFeature = canvas.features.size - 1
         message = "已加特征$seq：拖到画面上稳定不变的元素，拖结束自动裁原画质模板。" +
             if (seq == 1) " 第 1 个特征兼作点位锁点锚。" else " 组合方式在「框特征」态设 ALL / N-of-M。"
+        if (nestedEnabled) rebuildLogicTree()
     }
 
     /** 新增一个编号点位（相对同一锚，各自绑手势与间隔）。 */
@@ -271,10 +307,14 @@ fun SceneCanvasEditorDialog(
             return
         }
         val id = "p" + UUID.randomUUID().toString().take(8)
+        // v3.2.0 稳定序号：取现有最大 ordinal +1，删除中间点后新增不复用/不重排旧号。
+        val nextOrdinal = (canvas.points.maxOfOrNull { it.ordinal } ?: 0) + 1
         val point = CanvasPoint(
             id = id,
-            label = "点位${canvas.points.size + 1}",
+            label = "点位$nextOrdinal",
             x = canvas.pointX, y = canvas.pointY,
+            xPx = -1, yPx = -1, // 拖到画布上时由 onPointMove 写入原画像素真源
+            ordinal = nextOrdinal,
             gesture = SceneCanvas.PointGesture.TAP,
         )
         canvas = canvas.copy(points = canvas.points + point)
@@ -292,6 +332,7 @@ fun SceneCanvasEditorDialog(
         val updated = canvas.features.toMutableList()
         updated[index] = updated[index].copy(region = rect)
         canvas = canvas.copy(features = updated)
+        if (nestedEnabled) rebuildLogicTree() // 特征增删后保持分组引用一致
     }
 
     fun updateFeatureSim(index: Int, sim: Int) {
@@ -306,6 +347,7 @@ fun SceneCanvasEditorDialog(
         assets = newAssets
         canvas = canvas.copy(features = canvas.features.filterIndexed { i, _ -> i != index })
         selectedFeature = -1
+        if (nestedEnabled) rebuildLogicTree()
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -370,7 +412,13 @@ fun SceneCanvasEditorDialog(
                         // 闭包读到的可能仍是旧值 -1，导致走兼容落点分支、points 纹丝不动。
                         onPointMove = { idx, x, y ->
                             if (idx in canvas.points.indices) {
+                                // 宿主按索引更新点位的归一化坐标（v3.1.4 拖拽修复口径，保持调用形态）。
                                 updatePoint(idx) { it.copy(x = x, y = y) }
+                                // v3.2.0 双存储：再按索引补写原画绝对像素真源。
+                                // 底图尺寸为 0（异常/未抓帧）时像素记 -1，读口径回退到百分比派生。
+                                val px = if (canvas.widthPx > 0) (x / 100.0 * canvas.widthPx).toInt() else -1
+                                val py = if (canvas.heightPx > 0) (y / 100.0 * canvas.heightPx).toInt() else -1
+                                updatePoint(idx) { it.copy(xPx = px, yPx = py) }
                             } else {
                                 // idx == -1：老脚本单落点（points 为空）的兼容分支
                                 canvas = canvas.copy(pointX = x, pointY = y)
@@ -435,6 +483,47 @@ fun SceneCanvasEditorDialog(
                                 label = { Text("至少满足几个（N-of-M）") }, singleLine = true,
                             )
                         }
+                        // v3.2.0 两层分组组合：把特征分 A/B 两组，各选组合方式，外层再组合。
+                        // 仅用户心智词，「(组一且组二) 都满足才点」不暴露内部类型名。
+                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(
+                                checked = nestedEnabled,
+                                onCheckedChange = {
+                                    nestedEnabled = it
+                                    rebuildLogicTree()
+                                },
+                            )
+                            Text("分组组合（支持先分组再组合）", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (nestedEnabled) {
+                            Text("前 ${splitAt.coerceIn(1, canvas.features.size - 1)} 个为第一组，其余为第二组", style = MaterialTheme.typography.labelSmall)
+                            Slider(
+                                value = splitAt.coerceIn(1, canvas.features.size - 1).toFloat(),
+                                valueRange = 1f..(canvas.features.size - 1).toFloat(),
+                                steps = (canvas.features.size - 2).coerceAtLeast(0),
+                                onValueChange = { splitAt = it.toInt(); rebuildLogicTree() },
+                            )
+                            Text("第一组内：", style = MaterialTheme.typography.labelSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Combine.entries.forEach { cb ->
+                                    FilterChip(selected = groupACombine == cb, onClick = { groupACombine = cb; rebuildLogicTree() },
+                                        label = { Text(SceneBoard.combineLabel(cb)) })
+                                }
+                            }
+                            Text("第二组内：", style = MaterialTheme.typography.labelSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Combine.entries.forEach { cb ->
+                                    FilterChip(selected = groupBCombine == cb, onClick = { groupBCombine = cb; rebuildLogicTree() },
+                                        label = { Text(SceneBoard.combineLabel(cb)) })
+                                }
+                            }
+                            Text(
+                                "两组之间按上方「组合」方式合并。任一组含未裁模板的特征时不触发。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Text(
                             "运行时先校验画面和特征，都匹配了才会按坐标点击；只要有一项对不上就不会动作。",
                             style = MaterialTheme.typography.bodyMedium,
@@ -469,7 +558,7 @@ fun SceneCanvasEditorDialog(
                             FilterChip(
                                 selected = selectedPoint == i,
                                 onClick = { selectedPoint = i },
-                                label = { Text(p.label.ifBlank { "坐标${i + 1}" }) },
+                                label = { Text(p.label.ifBlank { "坐标${p.displayOrdinal(i)}" }) },
                             )
                             Text(
                                 "(${fmt(p.x)}, ${fmt(p.y)})%",
@@ -728,7 +817,7 @@ private fun CanvasBoard(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        "${i + 1}",
+                        "${p.displayOrdinal(i)}",
                         color = markerColor,
                         style = MaterialTheme.typography.labelSmall,
                     )

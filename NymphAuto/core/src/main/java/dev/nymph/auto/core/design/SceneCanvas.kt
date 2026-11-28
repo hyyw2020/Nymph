@@ -75,7 +75,34 @@ data class SceneCanvas(
      * 空 = 老画布脚本，由 [compileToActions] 降级为单 TAP（用 pointX/pointY）。
      */
     val points: List<CanvasPoint> = emptyList(),
+    /**
+     * v3.2.0 可嵌套组合树：非空时 [compileToActions] 用它编出嵌套 `Condition(COMBINE)`，
+     * 表达「(A∧B)∨(C∧D)」这类多层布尔结构。null（默认）= 老扁平 combine/minCount 门控，
+     * 与 v3.1.4 逐字一致。树中任一叶子引用的特征模板无效时**整条 fail-closed**（不派发），
+     * 绝不静默降级成「部分满足即触发」。
+     */
+    val logicTree: LogicGroup? = null,
 ) {
+    /**
+     * 组合逻辑树节点。一个组有自身 combine/minCount，children 每项要么引用一个
+     * [CanvasFeature.id]（对应一条 APPEAR_IMAGE），要么是嵌套子组。递归 data class 由
+     * kotlinx-serialization 原生支持；老脚本无此字段为 null。
+     */
+    @Serializable
+    data class LogicGroup(
+        val id: String = "",
+        val combine: Combine = Combine.ALL,
+        val minCount: Int = 1,
+        val children: List<LogicTerm> = emptyList(),
+    ) {
+        /** 树项：featureId 非空=引用特征叶子；group 非空=嵌套子组。两者都应只填其一。 */
+        @Serializable
+        data class LogicTerm(
+            val featureId: String = "",
+            val group: LogicGroup? = null,
+        )
+    }
+
     /** 点位手势类型（编译映射到 ActionType，不新增 Action 字段）。 */
     @Serializable
     enum class PointGesture {
@@ -85,7 +112,17 @@ data class SceneCanvas(
         SWIPE,      // 滑动 → ActionType.SWIPE(x,y → x2,y2)
     }
 
-    /** 一个编号点位：相对锚的落点 + 手势 + 间隔。 */
+    /**
+     * 一个编号点位：相对锚的落点 + 手势 + 间隔。
+     *
+     * v3.2.0 双存储：[xPx]/[yPx] 为抓帧原画上的**绝对像素**落点，[x]/[y] 为归一化百分比
+     * （0–100）。两者互为冗余、以像素为原画精度真源、百分比为跨分辨率通用表示；
+     * [pixelX]/[pixelY] 提供「有像素用像素、否则由百分比派生」的统一读口径。
+     *
+     * 稳定编号：[ordinal] 是用户可见 ①②③ 的**渲染层序号**，与底层身份 [id]（UUID）解耦；
+     * 删除中间点位后其余点位序号不重排。老画布脚本无 ordinal 时渲染层回退到列表下标，
+     * 行为与 v3.1.4 逐字一致。
+     */
     @Serializable
     data class CanvasPoint(
         val id: String,
@@ -93,6 +130,15 @@ data class SceneCanvas(
         /** 点位百分比坐标（画布底图 0–100）。 */
         val x: Double = 50.0,
         val y: Double = 50.0,
+        /**
+         * 抓帧原画上的绝对像素落点。-1 = 未记录（老脚本 / 新点尚未写回），此时由百分比派生。
+         */
+        val xPx: Int = -1,
+        val yPx: Int = -1,
+        /**
+         * 稳定渲染序号（1 起）。0 = 老脚本未设置，渲染层回退列表下标 (idx+1)。
+         */
+        val ordinal: Int = 0,
         /** 滑动终点（仅 SWIPE 用）。 */
         val x2: Double = 0.0,
         val y2: Double = 0.0,
@@ -106,7 +152,19 @@ data class SceneCanvas(
          * false（默认）= 写 Relative clickOffset，以锚匹配中心 + 偏移落点。绝不静默退化。
          */
         val useAbsolute: Boolean = false,
-    )
+    ) {
+        /** 原画像素 X：有像素真源用像素，否则按底图宽度由百分比派生。 */
+        fun pixelX(widthPx: Int): Int =
+            if (xPx >= 0) xPx else (x / 100.0 * widthPx).toInt()
+
+        /** 原画像素 Y：有像素真源用像素，否则按底图高度由百分比派生。 */
+        fun pixelY(heightPx: Int): Int =
+            if (yPx >= 0) yPx else (y / 100.0 * heightPx).toInt()
+
+        /** 用户可见序号：稳定序号优先，0（老脚本）回退到列表下标 +1。 */
+        fun displayOrdinal(indexFromZero: Int): Int =
+            if (ordinal > 0) ordinal else indexFromZero + 1
+    }
     /** 画布上的一个触发特征框。模板存 assets，这里只存 key + 几何 + 阈值。 */
     @Serializable
     data class CanvasFeature(
@@ -163,20 +221,51 @@ data class SceneCanvas(
         // 每个 child 来自一个 feature：自己的模板 / 阈值 / 搜索区。装配期逐条展开进
         // 同一次 findTemplates（同帧）；合取语义由 children 的 present 聚合得到。
         // 合取标记只落 Condition，绝不挪用 S4 的 SceneRule.globalFingerprint/globalMethod。
-        val gateCondition = Condition(
-            kind = ConditionKind.COMBINE,
-            combine = combine,
-            runCountLimit = minCount,
-            children = validFeatures.map { (f, b64) ->
-                Condition(
-                    kind = ConditionKind.APPEAR_IMAGE,
-                    imageData = b64,
-                    imageSimilarity = f.similarity.coerceIn(1, 100),
-                    region = f.region,
-                    repeatCheckUntilOk = false,
-                )
-            },
+        // v3.2.0 门控二选一：
+        // - logicTree == null → 老扁平 COMBINE(combine, m×APPEAR_IMAGE)，逐字等价 v3.1.4；
+        // - logicTree != null → 递归编嵌套 Condition(COMBINE)（底层 ExprEngine.eval 已递归）。
+        //   任一叶子引用的特征无有效模板、或子组为空 → 返回 null → 整条 fail-closed 不派发，
+        //   绝不静默降级成「部分满足即触发」。
+        val featureById = validFeatures.associate { (f, b64) -> f.id to (f to b64) }
+        fun leafCondition(f: CanvasFeature, b64: String) = Condition(
+            kind = ConditionKind.APPEAR_IMAGE,
+            imageData = b64,
+            imageSimilarity = f.similarity.coerceIn(1, 100),
+            region = f.region,
+            repeatCheckUntilOk = false,
         )
+        fun buildGate(group: LogicGroup): Condition? {
+            if (group.children.isEmpty()) return null
+            val kids = mutableListOf<Condition>()
+            for (term in group.children) {
+                val child: Condition = when {
+                    term.group != null -> buildGate(term.group) ?: return null
+                    term.featureId.isNotBlank() -> {
+                        val (f, b64) = featureById[term.featureId] ?: return null
+                        leafCondition(f, b64)
+                    }
+                    else -> return null
+                }
+                kids += child
+            }
+            return Condition(
+                kind = ConditionKind.COMBINE,
+                combine = group.combine,
+                runCountLimit = group.minCount,
+                children = kids,
+            )
+        }
+        val gateCondition: Condition? = if (logicTree != null) {
+            buildGate(logicTree)
+        } else {
+            Condition(
+                kind = ConditionKind.COMBINE,
+                combine = combine,
+                runCountLimit = minCount,
+                children = validFeatures.map { (f, b64) -> leafCondition(f, b64) },
+            )
+        }
+        if (gateCondition == null) return emptyList()
         fun anchorRule(ox: Double?, oy: Double?) = SceneRule(
             searchRoi = anchor.region,
             anchorRectPct = anchor.region,
