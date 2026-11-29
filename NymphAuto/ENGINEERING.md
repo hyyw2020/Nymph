@@ -1517,6 +1517,33 @@ collapsedBall → attachDrag → service.onDragAbsolute
 - **验收**：core/app 纯 JVM 单测全绿 + `verify_release.py --mode full` PASS + `release_eligible=true`（同源/签名 v2+v3/零投影/版本 3.2.3-82）+ 源码包可从零构建。真机边界（ORB 识别率与耗时、2 点同时长按的 onCompleted、跨线程 JNI 在各 ROM 的表现、长跑 RSS 曲线）**未验证**，不得冒充实测。
 
 
+### ADR-078 v3.2.3 双份源码审计回执：11 项采纳 / 3 项证伪 / 4 项不采纳
+
+- **地位**：本 ADR 记录对「v3.2.3 app 层审计（英文）」与「v3.2.3 全量审计（中文，BUG-01～13）」两份报告的逐条核验与处置。两份报告结论**不预设成立**：先看代码，再决定修 / 不修 / 记为边界。
+- **采纳并修复（11 项，均有回归或静态门禁）**：
+  1. **前台服务启动时序（原 BUG-01，P1）**：`begin()` 先 `buildEnhancer()`（同步 `OcrEngineFactory.create`，ONNX 模型 + 双 OrtSession 可能数秒）再 `refreshForeground()`。`startForegroundService` 启动后超时未进前台会被系统以 `ForegroundServiceDidNotStartInTimeException` 杀死。**修**：`begin()` 首行置 `pendingName` 并 `refreshForeground()`（同 id 重复提交幂等）；OCR 改为 `scope.launch(Dispatchers.IO)` 后台创建，未就绪时 `ocrNear` 返回 null（增强降级，事件仍按模板锚点落库）；创建/关闭用 `ocrLock` + 代次互斥，避免关闭与创建交错泄漏。门禁：`录制服务必须先前台化再创建OCR`。
+  2. **停止录制阻塞主线程（原 BUG-02，P1）**：`finishAndStop()` 在 `onStartCommand` 主线程同步 `drained.await(1200ms)` + `RecordCompiler.compile` + 文件写入，事件多时停止按钮无反馈、可触发 ANR。**修**：`finishing` 防重入；排空/编译/落盘整体 `withContext(Dispatchers.IO)`；主线程只做 toast/隐藏面板/`stopForeground`；`onDestroy` 在 `finishing` 期间不取消作用域，保证落盘完成。门禁：`停止录制不得在主线程等待排空与编译`。
+  3. **手势服务实例过期 + 停止无响应（原 BUG-03 + 报告一 2.2，P1）**：`dispatch()` 在 `mutex` **外**取 `AutoClickService.live()`，等锁期间服务可能被回收重连，随后拿旧实例派发；`catch (TimeoutCancellationException)` 把取消语义折成普通失败；超时后在途手势仍在执行，下一次提交会取消它。**修**：服务实例移入锁内重取 + `runCatching` 包住 `dispatchGesture`；`withTimeoutOrNull` 区分「本次等待超时」与「外层取消」；新增 `setStopPredicate`，派发前/提交前/回调后三处检查；超时记录 `inflightUntilMs`，下一次派发前最多让路 1.5s。门禁：`手势派发必须在锁内重取服务且区分超时与取消`。
+  4. **历史快照失败被静默忽略（原 BUG-04，P1·数据安全）**：`snapshot()` 丢弃 `AtomicTextFile.write` 返回值，磁盘满时快照丢失但主脚本照常推进 revision，`versions()` 出现空洞。**修**：写失败抛 `IOException`，本次保存中止（旧版本仍在原处）；`save()` 用进程级 `SAVE_LOCK` 包住「读旧版 → 快照 → 递增 → 写新版」，杜绝并发同 revision。回归：`历史目录不可写时保存失败且不推进版本` / `并发保存同名脚本版本号严格递增且历史不重复`。
+  5. **净化撞名导致脚本互相覆盖（原 BUG-05，P1·数据安全）**：`safeName` 把不同显示名折叠成同一文件名（`Test/Run` 与 `Test:Run` → `Test_Run.json`），后保存覆盖前者。核验时还发现报告未提的**更深一层**：`load`/`delete` 的「按文件名回退」不校验解码后的 `name`，`load("Test:Run")` 会读到 `Test/Run` 的内容并把它当上一版写进历史。**修**：新增 `ScriptStore.fileOf(name)`——候选文件属于别的脚本时改用 `<safeName>-<hash8>.json`；`load`/`delete` 回退分支必须解码且 `name` 一致；`ScriptRepository` 的历史前缀与 `versionRegexOf` 全部跟随实际文件名。回归：`净化撞名的两个不同脚本互不覆盖` / `load 与 delete 不会被同名净化文件串台` / `仓库历史跟随实际文件名且两个脚本互不串台`。
+  6. **增强队列无限增长（原 BUG-07，P1）**：`Channel.UNLIMITED` + 每条增强含截图/裁剪/PNG/Base64/OCR，事件快于增强时内存持续上涨。**修**：容量 256；满时 `trySend` 失败只丢增强（原始事件保留），累计丢增强次数在收尾日志显式报告。门禁：`增强队列必须有界且状态判断在锁内`。
+  7. **停止与事件接收竞争（原 BUG-08，P2）**：`accept` 的 `if (!active)` 在锁外，停止瞬间出现「事件已进列表、队列已关闭」的不一致。**修**：`active` 判断、原始事件入列、增强入队放进同一 `synchronized(lock)`；`finish` 的 `active=false` 与 `enhanceQueue.close()` 同临界区。
+  8. **浮窗位置提交失败仍写内部坐标（原 BUG-09，P2）**：`runCatching { wm.updateViewLayout }` 吞异常后仍写 `winX/winY` + `setWindowPos`，窗口没动而内部记成新位置，下一次拖动起点错位。**修**：拖动与折叠/展开均以 `updateViewLayout` 成败决定是否提交，失败回滚 `lp` 并告警。门禁：`浮窗位置必须提交成功才写内部坐标`。
+  9. **设置保存失败仍更新 UI（原 BUG-11，P2）**：三处设置用 `runCatching` 包 `SharedPreferences.apply()`（异步、永不报错），界面显示成功、重启回退。**修**：`VisualSettings/SceneGuardSettings/RecognitionSettings.save` 改 `commit()` 并返回 Boolean；`AppViewModel` 仅在成功时 `_state.update`，失败写错误日志。门禁：`设置保存失败不得更新界面状态`。
+  10. **录制与运行无互斥（报告一 2.3，P1·交互）**：两者都会截图/注入/占浮层，并行时帧被录制面板污染、事件串台、停止入口分不清停谁。**修**：`RunnerService.isRunning()` + `RecordingService.liveActive` 双向拒绝，明确 toast。门禁：`录制与运行必须双向互斥`。
+  11. **真值录制读取提前结束 + 全局 pkill（原 BUG-06，P1·功能未接线）**：`useLines` 读到当前 EOF 就返回（getevent 仍在写）；`pkill -f 'getevent -lt'` 可能一并终止其它会话。**修**：`RandomAccessFile` 按长度轮询 + 半行缓冲；优先按启动时 `echo $!` 的 PID 精确 `kill`，拿不到才回退；KDoc 明确标注**主源码无任何调用点、启用前必须补入口/真机回归/编译映射**。门禁：`真值录制不得再用全局 pkill 与读到EOF即结束`。
+- **证伪（3 项，不改代码）**：
+  1. **报告一 2.4「熔断打开时 suspectStreak 误报模板失效」**：不成立。`ScriptRunner.assessSpec` 在 `matches` 缺失（抓帧失败 / 解码失败）时先 `suspectStreak[specIdx] = 0` 再返回 `valid=false`，通道不可用**不会**累计疑似帧；`isSuspect` 还要求 `bestCxPx >= 0`（真有候选位置）。「通道死了」与「模板没了」已由 `valid` 三态分离。
+  2. **报告一 2.6 NodeFinder 空条件 / regex 路径**：报告自身结论为 "No bug"；复核一致——空条件返回 false（必须匹配至少一项）、正则只编译一次且不回退字面量包含。
+  3. **原 BUG-12/13「JNI 销毁边界 / JS 停止边界」**：`NativeHandle` 读写锁保证 `eval` 期间 `dispose` 无法进入，`stopLock` 内完成「检查已停止 + 清零」；本轮又给手势侧补了停止谓词。两条均无可复现路径，属建议性加固，不单独立项。
+- **不采纳（4 项，附理由）**：
+  1. **浮窗输入焦点状态机（原 BUG-10）**：`flags` 切换后输入法是否真正弹出，取决于 ROM 与 `InputMethodManager` 时序，只能在真机逐版本验证。静态加 `InputFocusState` 只会把「可能不弹」换成「可能卡在 REQUESTING」，收益不抵回归风险；明确记为真机待验证边界。
+  2. **`AutoClickService` generation token（报告一 2.1）**：`live()` 每次返回当前实例，手势引擎已在锁内重取，窗口已缩到提交瞬间；再加一层 generation 属重复防御，且要改所有公开入口。记为原生/服务层加固候选。
+  3. **进程级 `OverlayManager` / 统一状态机 / 大文件拆分（报告一 2.5 与中文报告第九节）**：结构性重构，会把「可证缺陷修复」变成「不可证回归」；本版只做能静态证明的互斥与提交校验。
+  4. **QuickJS 数值改 Long/BigInteger 专用通道（报告一 2.7）**：v3.2.3 的整数优先归一已覆盖 `sleep`/坐标/超时（均为 `toLong()` 入口），再加并行通道会造成两套数值语义。不修。
+- **验收**：core 1023 项 / app 全量单测 0 失败 + `verify_release.py --mode full` PASS + `release_eligible=true`（版本 3.2.4-83）+ 源码包从零构建。真机边界（键盘焦点时序、Shizuku getevent 输出格式、多指长按回调、ORB 识别率、长跑 RSS）**未验证**。
+
+
 ## 二、路线图（ROADMAP）
 
 | 优先级 | 项目 | 状态 | 说明 |

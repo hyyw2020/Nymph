@@ -42,12 +42,12 @@ class ScriptRepository(
     }
 
     /** 保存并返回带新修订号的脚本；旧版本自动进历史。 */
-    fun save(script: Script): Script {
+    fun save(script: Script): Script = synchronized(SAVE_LOCK) {
         val previous = store.load(script.name)
         if (previous != null) snapshot(previous)
         val next = script.copy(revision = (previous?.revision ?: 0) + 1)
         store.save(next)
-        return next
+        next
     }
 
     /** 某脚本的历史版本（新→旧），不含当前版本。 */
@@ -87,7 +87,12 @@ class ScriptRepository(
         if (rev <= 0) return
         val f = File(history, "${prefixOf(s.name)}$rev$SUFFIX")
         // v2.9.0：历史快照同样原子写，回滚点不会是半截文件。
-        AtomicTextFile.write(f, ScriptCompressor.encode(s))
+        // v3.2.4：此前忽略 write 返回值——磁盘满 / 目录不可写时快照静默丢失，
+        // 主脚本却照常推进 revision，`versions()` 里出现空洞，回滚承诺失效。
+        // 快照是保存事务的一部分：写不进去就让本次保存失败，旧版本仍在原处，数据不丢。
+        if (!AtomicTextFile.write(f, ScriptCompressor.encode(s))) {
+            throw java.io.IOException("历史版本备份失败：${f.name}（本次保存已中止）")
+        }
         trim(s.name)
     }
 
@@ -98,14 +103,29 @@ class ScriptRepository(
         }
     }
 
-    private fun prefixOf(name: String): String = ScriptStore.safeName(name) + ".r"
+    /**
+     * 历史文件名前缀（v3.2.4）：跟随 [ScriptStore.fileOf] 的**真实**文件名。
+     * 净化撞名时主文件是 `<safeName>-<hash>.json`，历史也必须是同一前缀，
+     * 否则 `versions()/restore()/purge()` 会指向另一个脚本的历史。
+     */
+    private fun prefixOf(name: String): String =
+        store.fileOf(name).nameWithoutExtension + ".r"
 
-    /** 完整锚定的历史版本文件名正则：^<safeName>.r<数字>.naz$。 */
+    /** 完整锚定的历史版本文件名正则：^<实际文件前缀>.r<数字>.naz$。 */
     private fun versionRegexOf(name: String): Regex =
-        Regex("^" + Regex.escape(ScriptStore.safeName(name)) + """\.r(\d+)\.naz$""")
+        Regex("^" + Regex.escape(store.fileOf(name).nameWithoutExtension) + """\.r(\d+)\.naz$""")
 
     companion object {
         private const val SUFFIX = ".naz"
         private val REV_REGEX = Regex("""\.r(\d+)\.naz$""")
+
+        /**
+         * 保存事务锁（v3.2.4）。`save()` 是「读旧版本 → 写快照 → 递增 revision →
+         * 写新版本」四步，旧实现各步只依赖 ScriptStore 自己的小锁，两个线程同时
+         * 保存同名脚本会读到同一个 revision，历史文件互相覆盖、版本号重复。
+         * 仓库实例由 UI / 悬浮编辑器各自 new，实例锁挡不住，故用进程级锁；
+         * 顺序固定为 SAVE_LOCK → store.lock，不会反向持锁。
+         */
+        private val SAVE_LOCK = Any()
     }
 }

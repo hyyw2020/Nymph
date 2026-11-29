@@ -40,15 +40,16 @@ object RecognitionSettings {
         ).sanitized()
     }
 
-    fun save(ctx: Context, cfg: RecognitionTuning) {
+    /** v3.2.4：返回是否真正落盘（`commit()`），调用方据此决定是否更新 UI 状态。 */
+    fun save(ctx: Context, cfg: RecognitionTuning): Boolean {
         val c = cfg.sanitized()
-        prefs(ctx).edit()
+        return prefs(ctx).edit()
             .putString(K_MODE, c.pollMode.name)
             .putLong(K_CUSTOM, c.customIntervalMs)
             .putBoolean(K_MOTION, c.motionPrediction)
             .putBoolean(K_NARROW, c.narrowRoi)
             .putLong(K_RETRY, c.retryWindowMs)
             .putLong(K_COND_WAIT, c.conditionFailWaitMs)
-            .apply()
+            .commit()
     }
 }

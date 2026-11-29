@@ -53,10 +53,22 @@ class RecordingSession(
 
     private val lock = Any()
     private var events = mutableListOf<RecordEvent>()
-    private val enhanceQueue = Channel<RecordEvent>(Channel.UNLIMITED)
+
+    /**
+     * 增强队列（v3.2.4：由 UNLIMITED 改为有界）。
+     *
+     * 增强一条要截图 + 裁剪 + PNG + Base64 + OCR，数百毫秒；事件产生速度更快时
+     * 无限队列会让待处理事件与临时 Bitmap 一起堆积，长录制把内存推高。
+     * 容量满后 `trySend` 失败只丢**增强**（退化为仅语义锚点），原始事件仍在
+     * [events] 里，脚本动作不会少——这与「增强是尽力而为」的既有契约一致。
+     */
+    private val enhanceQueue = Channel<RecordEvent>(ENHANCE_QUEUE_CAPACITY)
     private var enhanceJob: Job? = null
     @Volatile
     private var active = false
+    /** 增强队列拥塞（满）次数，供收尾日志判断是否需要调大容量/降级。 */
+    @Volatile
+    private var enhanceDropped = 0
 
     /** 后台增强队列排空信号：finish() 据此等待已入队事件处理完，避免末尾增强丢失。 */
     private var drained = CountDownLatch(1)
@@ -80,9 +92,15 @@ class RecordingSession(
 
     /** 由 RecorderBus 的 sink 调用：只入队、立即返回。 */
     fun accept(e: RecordEvent) {
-        if (!active) return
+        // v3.2.4：状态判断、原始事件入列、增强入队放进**同一个**同步边界。
+        // 旧实现 `if (!active)` 在锁外，停止瞬间可能「事件已进列表、队列已关闭」，
+        // 造成同一轮录制里部分事件有增强、部分没有，且无法从日志判断原因。
         val count = synchronized(lock) {
+            if (!active) return
             events.add(e)
+            if (needsEnhance(e) && enhancer != null && enhanceQueue.trySend(e).isFailure) {
+                enhanceDropped++
+            }
             events.size
         }
         // v1.2.1：首条与每 10 条打一次进度日志。无悬浮窗权限时这是用户
@@ -91,10 +109,6 @@ class RecordingSession(
             RunLog.i("Record", "已记录 $count 个事件（最新 ${e.kind.name}）")
         }
         runCatching { onEventCount(count) }
-        // 只为「语义锚点不足」的点击做视觉增强，避免每个事件都截图
-        if (needsEnhance(e) && enhancer != null) {
-            enhanceQueue.trySend(e)
-        }
     }
 
     private fun needsEnhance(e: RecordEvent): Boolean {
@@ -176,8 +190,12 @@ class RecordingSession(
      * （退化成坐标锚点，甚至因无锚点被跳过）。等待有上限，慢 OCR 不会卡住停止操作。
      */
     fun finish(name: String, compiler: RecordCompiler = RecordCompiler()): Pair<Script, RecordReport> {
-        active = false
-        enhanceQueue.close()
+        // v3.2.4：关输入与关队列在同一临界区，与 accept 的「判断 + 入列 + 入队」互斥，
+        // 不再出现「active=false 之后事件仍被写进列表」的窗口。
+        synchronized(lock) {
+            active = false
+            enhanceQueue.close()
+        }
         val drainedInTime = runCatching {
             drained.await(FINISH_DRAIN_MS, TimeUnit.MILLISECONDS)
         }.getOrDefault(false)
@@ -185,6 +203,12 @@ class RecordingSession(
         val snapshot = synchronized(lock) { events.toList() }
         val result = compiler.compile(name, snapshot)
         RunLog.i("Record", "录制结束：${result.report.oneLine()}")
+        if (enhanceDropped > 0) {
+            RunLog.w(
+                "Record",
+                "增强队列曾满 $enhanceDropped 次：这些事件只保留语义/坐标锚点（原始动作未丢失）",
+            )
+        }
         return result.script to result.report
     }
 
@@ -196,5 +220,8 @@ class RecordingSession(
     companion object {
         /** 结束录制时等待后台增强排空的上限（毫秒）；远低于 Service ANR 阈值。 */
         private const val FINISH_DRAIN_MS = 1200L
+
+        /** 增强队列容量：约 64～128 条即可覆盖一次快速操作；256 留出重试余量。 */
+        private const val ENHANCE_QUEUE_CAPACITY = 256
     }
 }

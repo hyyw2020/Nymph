@@ -37,6 +37,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -64,7 +65,18 @@ class RecordingService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var session: RecordingSession? = null
     /** 录制期创建的 OCR 引擎：OcrEngineFactory.create 契约要求调用方 close()。 */
+    @Volatile
     private var ocrEngine: OcrEngine? = null
+    /** v3.2.4：OCR 后台创建任务；关闭时取消，避免「已停止还新建引擎」。 */
+    private var ocrJob: kotlinx.coroutines.Job? = null
+    /** v3.2.4：关闭标记 + 创建/关闭互斥，杜绝创建完成与 closeOcr 交错导致泄漏。 */
+    private val ocrLock = Any()
+    private var ocrClosed = false
+    /** v3.2.4：创建代次；closeOcr / 新一轮 begin 后旧任务的结果自动作废。 */
+    private var ocrGeneration = 0
+    /** v3.2.4：停止流程已启动（防重复点击触发重复编译/保存）。 */
+    @Volatile
+    private var finishing = false
     private var panel: RecordPanel? = null
     private var panelParams: WindowManager.LayoutParams? = null
     private lateinit var wm: WindowManager
@@ -103,7 +115,21 @@ class RecordingService : Service() {
     }
 
     private fun begin(name: String?) {
+        // v3.2.4：**先**建立前台通知，再做任何可能耗时的初始化。
+        // 旧顺序把 buildEnhancer()（ONNX 模型加载 / OrtSession 创建）放在
+        // refreshForeground() 之前；startForegroundService 启动后若 5 秒内没进前台，
+        // 系统直接抛 ForegroundServiceDidNotStartInTimeException 杀进程。
+        // refreshForeground 只是同一通知 id 的重复提交，幂等。
+        pendingName = name?.takeIf { it.isNotBlank() } ?: defaultName()
+        runCatching { refreshForeground() }
         if (session != null) { toast("已在录制中"); return }
+        // v3.2.4：与 RunnerService 的启动互斥成对出现——脚本运行中不开录制。
+        if (RunnerService.isRunning()) {
+            RunLog.w("Record", "拒绝开始录制：脚本正在运行")
+            toast("脚本正在运行，请先停止后再录制")
+            stopSelf()
+            return
+        }
         // 编辑器坐标拾取浮层不参与录制，启动即强制关闭（幂等），
         // 避免全屏可触摸层常驻干扰其他 APP 或污染后续截图。
         CoordinatePicker.dismiss()
@@ -120,7 +146,6 @@ class RecordingService : Service() {
             return
         }
         startedAt = SystemClock.elapsedRealtimeCompat()
-        pendingName = name?.takeIf { it.isNotBlank() } ?: defaultName()
         val frame = runCatching { svc.frame() }.getOrNull()
         // v2.7.0：传入本应用包名 → 启用「过滤自扰事件 + 待命到切出本应用」。
         // 用户点"开始录制"后不用急着切后台，点击器内的一切操作都不会被记进脚本。
@@ -182,17 +207,38 @@ class RecordingService : Service() {
      * 增强器：无障碍截图 + 离线 OCR。
      * OCR 引擎由 [dev.nymph.auto.engine.OcrEngineFactory] 提供，
      * 优先 ONNX Runtime 可插拔通道，不可用时优雅降级（仅录语义/模板锚点）。
+     *
+     * v3.2.4：OCR 改为**后台创建**。模型读取 / OrtSession 初始化可能数百 ms 到数秒，
+     * 旧实现在 `begin()`（主线程、前台化之前）同步执行，既拖慢录制就绪，也可能
+     * 撞上前台服务时限。创建期间 `ocrNear` 直接返回 null，事件仍按模板锚点落库；
+     * 引擎就绪后后续事件自动恢复 OCR。关闭与创建用 [ocrLock] 互斥，避免泄漏。
      */
     private fun buildEnhancer(): RecordingSession.Enhancer? {
         val svc = AutoClickService.live() ?: return null
         closeOcr() // 防御：异常路径下重复 begin 不遗留旧引擎
-        val ocr = runCatching { dev.nymph.auto.engine.OcrEngineFactory.create(this) }.getOrNull()
-        ocrEngine = ocr
+        // 重新开放创建；代次用于让「上一轮尚未返回的创建任务」失效。
+        val gen = synchronized(ocrLock) {
+            ocrClosed = false
+            ++ocrGeneration
+        }
+        ocrJob = scope.launch(Dispatchers.IO) {
+            val created = runCatching { dev.nymph.auto.engine.OcrEngineFactory.create(this@RecordingService) }
+                .getOrNull()
+            if (created == null) {
+                RunLog.w("Record", "OCR 引擎不可用，本次录制仅记录语义/模板锚点")
+                return@launch
+            }
+            val keep = synchronized(ocrLock) {
+                if (ocrClosed || ocrGeneration != gen) false else { ocrEngine = created; true }
+            }
+            if (!keep) runCatching { created.close() }
+        }
         return object : RecordingSession.Enhancer {
             override suspend fun screenshot() = runCatching { svc.screenshotBitmap() }.getOrNull()
 
             override suspend fun ocrNear(bmp: android.graphics.Bitmap, x: Int, y: Int): String? {
-                val engine = ocr ?: return null
+                // 未就绪 / 已关闭 → 本次增强降级，不阻塞也不报错。
+                val engine = synchronized(ocrLock) { ocrEngine } ?: return null
                 if (!engine.available) return null
                 val boxes = runCatching { engine.recognize(bmp) }.getOrElse { return null }
                 // 取离锚点最近、且非空的文字行
@@ -220,12 +266,22 @@ class RecordingService : Service() {
      * 关闭，仅录制链路遗漏）。必须在增强协程排空之后调用，避免增强中途关闭引擎。
      */
     private fun closeOcr() {
-        ocrEngine?.let { runCatching { it.close() } }
-        ocrEngine = null
+        ocrJob?.cancel()
+        ocrJob = null
+        val old = synchronized(ocrLock) {
+            ocrClosed = true
+            ocrEngine.also { ocrEngine = null }
+        }
+        old?.let { runCatching { it.close() } }
     }
 
     private fun finishAndStop() {
+        if (finishing) {
+            RunLog.i("Record", "停止流程已在进行，忽略重复请求")
+            return
+        }
         val s = session ?: run { stopSelf(); return }
+        finishing = true
         // v1.2.1：结束时给出「系统到底派发了什么」的完整统计。即便脚本为空，
         // 也能从这一行判断是「目标 APP 不发被动语义事件」还是「本工程丢弃了事件」。
         // v2.9.2：必须在 stop() 之前采集 signal —— stop 会重置 gate（armed 丢失）
@@ -236,51 +292,83 @@ class RecordingService : Service() {
         RunLog.i("Record", "录制诊断：$diagnostics")
         capabilityJob?.cancel()
         capabilityJob = null
+        idleJob?.cancel()
+        idleJob = null
         RecorderBus.stop()
-        // finish() 会先等后台增强排空（增强期间仍在用 ocrEngine），故必须在其后释放。
-        // 编译可能因超大脚本 OOM 抛异常：无论成败都必须复位前台状态，
-        // 否则界面会一直显示「录制中」而服务已不可用。
-        val compiled = runCatching { s.finish(pendingName, RecordCompiler()) }
-        closeOcr()
-        session = null
-        liveActive = false
-        liveArmed = false
-        val (script, report) = compiled.getOrElse { e ->
-            RunLog.e("Record", "编译失败：${e.javaClass.simpleName}: ${e.message}")
-            toast("保存失败：${e.message ?: e.javaClass.simpleName}")
+        // v3.2.4：排空增强（最长 1.2s）+ 编译 + 落盘全部搬到 IO。
+        // 旧实现直接在 onStartCommand 主线程跑完这三步：录制事件多时点「停止并保存」
+        // 没有即时反馈，悬浮面板/主界面一起冻结，极端情况触发 ANR。
+        scope.launch {
+            var script: dev.nymph.auto.core.model.Script? = null
+            var report: dev.nymph.auto.core.recorder.RecordReport? = null
+            var compileError: Throwable? = null
+            var saveError: Throwable? = null
+            withContext(Dispatchers.IO) {
+                runCatching { s.finish(pendingName, RecordCompiler()) }
+                    .onSuccess { (sc, rp) ->
+                        script = sc
+                        report = rp
+                        if (sc.actions.isNotEmpty()) {
+                            // 事件流明文留档，便于事后审计「录制器到底记了什么」
+                            runCatching {
+                                File(filesDir, "recordings").mkdirs()
+                                File(filesDir, "recordings/${safeStamp()}.events.json")
+                                    .writeText(RecordCodec.encode(s.eventsForAudit()))
+                            }
+                            // v3.2.4：落盘也在 IO，且结果必须带回主线程判定成败。
+                            runCatching { ScriptStore(File(filesDir, "scripts")).save(sc) }
+                                .onFailure { saveError = it }
+                        }
+                    }
+                    .onFailure { compileError = it }
+            }
+            // 增强队列已排空/取消，此处关闭不会再打断正在进行的 OCR。
+            closeOcr()
+            session = null
+            liveActive = false
+            liveArmed = false
+            val sc = script
+            val rp = report
+            if (compileError != null || sc == null || rp == null) {
+                val e = compileError
+                RunLog.e("Record", "编译失败：${e?.javaClass?.simpleName}: ${e?.message}")
+                Toast.makeText(
+                    this@RecordingService,
+                    "保存失败：${e?.message ?: e?.javaClass?.simpleName ?: "未知错误"}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } else if (sc.actions.isEmpty()) {
+                // v2.9.2：不再只给一句「未录到有效动作，已取消」——用户由此完全
+                // 不知道为什么、更不知道该改用什么方式，正是本轮装机负向评估的成因。
+                // 完整指引（根因 + 替代路径 + 诊断）写进日志页，toast 用短版。
+                RunLog.w("Record", RecordabilityGuard.finishGuidance(verdict, diagnostics))
+                Toast.makeText(
+                    this@RecordingService,
+                    RecordabilityGuard.finishToast(verdict),
+                    Toast.LENGTH_LONG,
+                ).show()
+            } else if (saveError != null) {
+                val e = saveError
+                RunLog.e("Record", "保存失败：${e?.message}")
+                Toast.makeText(
+                    this@RecordingService,
+                    "保存失败：${e?.message ?: e?.javaClass?.simpleName}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } else {
+                RunLog.i("Record", "已保存「${sc.name}」：${rp.oneLine()}")
+                Toast.makeText(
+                    this@RecordingService,
+                    "已保存「${sc.name}」：${rp.oneLine()}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
             hidePanel()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
-            return
+            // 收尾完成，释放服务作用域（onDestroy 在 finishing 期间不会取消它）。
+            scope.cancel()
         }
-
-        if (script.actions.isEmpty()) {
-            // v2.9.2：不再只给一句「未录到有效动作，已取消」——用户由此完全
-            // 不知道为什么、更不知道该改用什么方式，正是本轮装机负向评估的成因。
-            // 完整指引（根因 + 替代路径 + 诊断）写进日志页，toast 用短版。
-            RunLog.w("Record", RecordabilityGuard.finishGuidance(verdict, diagnostics))
-            toast(RecordabilityGuard.finishToast(verdict))
-        } else {
-            // 事件流明文留档，便于事后审计「录制器到底记了什么」
-            runCatching {
-                File(filesDir, "recordings").mkdirs()
-                File(filesDir, "recordings/${safeStamp()}.events.json")
-                    .writeText(RecordCodec.encode(s.eventsForAudit()))
-            }
-            val store = ScriptStore(File(filesDir, "scripts"))
-            runCatching { store.save(script) }
-                .onSuccess {
-                    RunLog.i("Record", "已保存「${script.name}」：${report.oneLine()}")
-                    toast("已保存「${script.name}」：${report.oneLine()}")
-                }
-                .onFailure { e ->
-                    RunLog.e("Record", "保存失败：${e.message}")
-                    toast("保存失败：${e.message}")
-                }
-        }
-        hidePanel()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     // ------------------------------------------------------------ 悬浮控制面板
@@ -493,8 +581,14 @@ class RecordingService : Service() {
         idleJob = null
         capabilityJob?.cancel()
         capabilityJob = null
-        scope.cancel()      // 先停后台增强协程，避免其仍在使用 OCR 引擎
-        closeOcr()          // 服务异常终止/被杀时也要释放，不能只依赖正常 finish
+        if (finishing) {
+            // v3.2.4：停止流程正在 IO 里排空增强/编译/落盘（finishAndStop 的协程）。
+            // 此时取消 scope 会把用户刚录的脚本丢掉；让它跑完，由该协程自己收尾。
+            RunLog.i("Record", "服务销毁时保存仍在进行，保留协程直至落盘完成")
+        } else {
+            scope.cancel()      // 先停后台增强协程，避免其仍在使用 OCR 引擎
+            closeOcr()          // 服务异常终止/被杀时也要释放，不能只依赖正常 finish
+        }
         super.onDestroy()
     }
 

@@ -14,7 +14,8 @@ import java.io.File
  *  - 纯 JVM（File 抽象），core 单测用临时目录即可验证；
  *  - 编解码走 [ScriptCodec]（与 RunnerService 传输同一格式）；
  *  - 宽容：坏文件跳过不计入列表，绝不因单文件损坏影响整体；
- *  - 文件名净化：脚本名转安全文件名，重名覆盖（视为再次保存）。
+ *  - 文件名净化：脚本名转安全文件名，重名覆盖（视为再次保存）；
+ *  - v3.2.4：不同显示名净化后撞名时不再互相覆盖（见 [fileOf]）。
  */
 class ScriptStore(private val dir: File) {
 
@@ -130,8 +131,46 @@ class ScriptStore(private val dir: File) {
      * v2.9.0：写入改走 [AtomicTextFile]（临时文件→fsync→rename），
      * 编辑会话中被杀不会留下「写了一半」的文件导致脚本凭空消失。
      */
+    /**
+     * 解析某个显示名对应的真实文件（v3.2.4）。
+     *
+     * 旧实现只用 `safeName(name)` 推导文件名，导致两个**不同显示名**净化后相同
+     * （如 `Test/Run` 与 `Test:Run` 都变成 `Test_Run`）时互相覆盖：后保存的脚本
+     * 直接抹掉前一个，且 [list] 里也只剩一条。重名迁移只处理「解码后 name 相同」，
+     * 对这种情况无能为力。
+     *
+     * 现在的规则：
+     *  1. 候选 `<safeName>.json` 不存在 → 新脚本，直接用该路径；
+     *  2. 候选存在且内部 name 相同（或文件已损坏）→ 视为同一脚本，覆盖保存；
+     *  3. 候选存在但内部 name 是**另一个**脚本 → 说明发生净化碰撞：先找是否已有
+     *     该 name 的其它文件（历史哈希后缀），没有则改用 `<safeName>-<hash8>.json`。
+     *
+     * 不迁移、不改旧文件名：已有脚本的落点与历史前缀保持原样，只在新冲突时生效。
+     */
+    fun fileOf(name: String): File {
+        val base = File(dir, safeName(name) + SUFFIX)
+        if (!base.isFile) return base
+        val current = runCatching { ScriptCodec.decode(base.readText()) }.getOrNull()
+        if (current == null || current.name == name) return base
+        // 已有该显示名的其它文件（哈希后缀）：复用，避免每次保存都再算一个新名字。
+        (dir.listFiles() ?: emptyArray()).firstOrNull { f ->
+            f.isFile && f.name.endsWith(SUFFIX) && f != base &&
+                runCatching { ScriptCodec.decode(f.readText())?.name }.getOrNull() == name
+        }?.let { return it }
+        val hash = Integer.toHexString(name.hashCode())
+        var candidate = File(dir, safeName(name) + "-" + hash + SUFFIX)
+        var n = 2
+        while (candidate.isFile) {
+            val other = runCatching { ScriptCodec.decode(candidate.readText()) }.getOrNull()
+            if (other == null || other.name == name) return candidate
+            candidate = File(dir, safeName(name) + "-" + hash + "-" + n + SUFFIX)
+            n++
+        }
+        return candidate
+    }
+
     fun save(script: Script): File = synchronized(lock) {
-        val f = File(dir, safeName(script.name) + SUFFIX)
+        val f = fileOf(script.name)
         // v2.9.4：原子写返回 Boolean。此前忽略返回值，磁盘满 / 目录不可写 /
         // 目标被占用时仍返回 File，上层 `runCatching { store.save() }.onSuccess`
         // 会误报「已保存」，脚本实际丢失。失败必须显式抛错，交给既有错误路径提示。
@@ -145,20 +184,33 @@ class ScriptStore(private val dir: File) {
         f
     }
 
-    /** 按列表项名称删除（匹配 name 字段或文件名）。 */
+    /**
+     * 按列表项名称删除（匹配 name 字段或文件名）。
+     *
+     * v3.2.4：文件名回退分支必须**校验解码后的 name**。旧实现只看
+     * `<safeName>.json` 是否存在就删——`Test:Run` 会把 `Test/Run`
+     * 的同名净化文件删掉，属于跨脚本误删。
+     */
     fun delete(name: String): Boolean {
-        val target = list().firstOrNull { it.name == name }?.file
-            ?: File(dir, safeName(name) + SUFFIX).takeIf { it.exists() }
-            ?: return false
-        return target.delete()
+        list().firstOrNull { it.name == name }?.let { return it.file.delete() }
+        val f = File(dir, safeName(name) + SUFFIX).takeIf { it.isFile } ?: return false
+        val s = runCatching { ScriptCodec.decode(f.readText()) }.getOrNull() ?: return false
+        return if (s.name == name) f.delete() else false
     }
 
-    /** 按名称读取完整脚本。 */
+    /**
+     * 按名称读取完整脚本。
+     *
+     * v3.2.4：同样要校验回退文件的身份，否则 `load("Test:Run")` 会读到
+     * `Test/Run` 的内容，随后 save 把它当「上一版」快照、revision 也串台。
+     */
     fun load(name: String): Script? {
-        val f = list().firstOrNull { it.name == name }?.file
-            ?: File(dir, safeName(name) + SUFFIX).takeIf { it.exists() }
-            ?: return null
-        return runCatching { ScriptCodec.decode(f.readText()) }.getOrNull()
+        list().firstOrNull { it.name == name }?.let { item ->
+            return runCatching { ScriptCodec.decode(item.file.readText()) }.getOrNull()
+        }
+        val f = File(dir, safeName(name) + SUFFIX).takeIf { it.isFile } ?: return null
+        val s = runCatching { ScriptCodec.decode(f.readText()) }.getOrNull() ?: return null
+        return if (s.name == name) s else null
     }
 
     companion object {

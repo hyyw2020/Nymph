@@ -750,10 +750,15 @@ class FloatingEditorService : Service() {
         // 用面板实测高度而非「假设 62% 屏高」做 clamp，且尺寸全部来自缓存。
         val h = if (collapsed) size else p.measuredExpandedHeight()
         val (cx, cy) = FloatingEditorLayout.clampPosition(winX, winY, lp.width, h, screenW, screenH)
-        winX = cx; winY = cy
         lp.x = cx; lp.y = cy
-        runCatching { wm.updateViewLayout(p, lp) }
-        p.setWindowPos(cx, cy)
+        // v3.2.4：与拖动同一原则——提交成功才认新坐标，失败不污染拖动起点。
+        val resized = runCatching { wm.updateViewLayout(p, lp) }.isSuccess
+        if (resized) {
+            winX = cx; winY = cy
+            p.setWindowPos(cx, cy)
+        } else {
+            RunLog.w("FloatEditor", "折叠/展开布局提交失败，保留原内部坐标 ($winX,$winY)")
+        }
         refreshForeground()
     }
 
@@ -806,8 +811,16 @@ class FloatingEditorService : Service() {
             startX, startY, downRawX, downRawY, rawX, rawY, lp.width, h, screenW, screenH,
         )
         lp.x = nx; lp.y = ny
+        // v3.2.4：只有 WindowManager 真正接受这次布局，才提交内部坐标。
+        // 旧实现 runCatching 吞掉失败后仍写 winX/winY + setWindowPos：窗口还在原处，
+        // 内部却记成新位置，下一次拖动会从错误起点算，越拖越偏（且日志无任何痕迹）。
+        val moved = runCatching { wm.updateViewLayout(p, lp) }.isSuccess
+        if (!moved) {
+            lp.x = beforeX; lp.y = beforeY
+            RunLog.w("FloatEditor", "悬浮窗位置提交失败，保持内部坐标 ($beforeX,$beforeY)")
+            return
+        }
         winX = nx; winY = ny
-        runCatching { wm.updateViewLayout(p, lp) }
         p.setWindowPos(nx, ny)
         // v2.9.17 / D3：旁路记录本次提交的前后坐标，聚合进四态诊断结论。
         p.onDragCommit(beforeX, beforeY, lp.x, lp.y)

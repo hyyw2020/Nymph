@@ -24,7 +24,8 @@ object SceneGuardSettings {
 
     fun load(ctx: Context): Boolean = prefs(ctx).getBoolean(K_ENABLED, true)
 
-    fun save(ctx: Context, enabled: Boolean) {
-        prefs(ctx).edit().putBoolean(K_ENABLED, enabled).apply()
+    /** v3.2.4：返回是否真正落盘（`commit()`），调用方据此决定是否更新 UI 状态。 */
+    fun save(ctx: Context, enabled: Boolean): Boolean {
+        return prefs(ctx).edit().putBoolean(K_ENABLED, enabled).commit()
     }
 }

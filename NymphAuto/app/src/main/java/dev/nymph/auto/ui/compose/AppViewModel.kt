@@ -196,19 +196,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 变更会在下一个动作生效；总开关关闭时脚本时序与 v2.3.0 完全一致。
      */
     fun setVisual(next: VisualConfig) {
-        runCatching { VisualSettings.save(ctx, next) }
+        // v3.2.4：写盘失败（存储只读 / 空间异常）时保持旧状态，不能只改内存。
+        // 否则界面显示「已开启」，重启后回退，用户会当作开关失灵。
+        if (!VisualSettings.save(ctx, next)) {
+            RunLog.e("Settings", "可视化配置保存失败，界面保持原状态")
+            return
+        }
         _state.update { it.copy(visual = next) }
     }
 
     /** 回放界面校验开关（v2.5.0）：下一次运行生效，不影响正在执行的脚本。 */
     fun setSceneGuard(enabled: Boolean) {
-        runCatching { SceneGuardSettings.save(ctx, enabled) }
+        if (!SceneGuardSettings.save(ctx, enabled)) {
+            RunLog.e("Settings", "场景校验开关保存失败，界面保持原状态")
+            return
+        }
         _state.update { it.copy(sceneGuard = enabled) }
     }
 
     /** 识别调度调参（v2.7.0）：下一次运行由 RunnerService 读取生效。 */
     fun setRecognition(next: RecognitionTuning) {
-        runCatching { RecognitionSettings.save(ctx, next) }
+        if (!RecognitionSettings.save(ctx, next)) {
+            RunLog.e("Settings", "识别调度配置保存失败，界面保持原状态")
+            return
+        }
         _state.update { it.copy(recognition = next) }
     }
 

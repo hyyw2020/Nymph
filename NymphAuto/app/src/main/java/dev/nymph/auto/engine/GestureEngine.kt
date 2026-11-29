@@ -7,16 +7,17 @@ import dev.nymph.auto.core.vision.EdgeSafety
 import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.core.runner.GroupDispatch
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 手势引擎：规划 GestureDescription 并串行派发。
  *
  * - Mutex 保证手势不重叠（并发点击会互相取消）
- * - CompletableDeferred + withTimeout 把异步回调转同步挂起，超时不卡死
+ * - CompletableDeferred + withTimeoutOrNull 把异步回调转同步挂起，超时不卡死
+ * - 派发前重取服务实例 + 停止谓词检查（v3.2.4）
  * - dispatch 前重新校验服务实例有效性（R4 修复）
  * - 形态随机（裁定阶段 3.2）：DOWN-UP 间 1~2 个亚像素 MOVE、滑动轻微弯曲。
  *   注意：pressure/size 变化需要 Shizuku injectInputEvent 通道（未接入），
@@ -31,6 +32,28 @@ class GestureEngine {
     )
 
     private val mutex = Mutex()
+
+    /**
+     * 停止谓词（v3.2.4）：由 RunnerService 注入，返回 true = 用户已请求停止。
+     *
+     * 停止不能只依赖「取消外层协程」：`dispatchGesture` 提交后即返回，系统仍在
+     * 执行；取消协程只会让 `await` 提前抛 CancellationException，手势照样跑完。
+     * 在派发前、提交前、回调后各查一次，保证长批次不再「停了还继续点」。
+     */
+    @Volatile
+    private var stopPredicate: () -> Boolean = { false }
+
+    fun setStopPredicate(predicate: () -> Boolean) {
+        stopPredicate = predicate
+    }
+
+    /**
+     * 超时后仍在途的手势窗口（elapsedRealtime）。超时只说明「没等到回调」，
+     * 不代表系统已停止执行；立刻派发下一条会让系统取消前一条，表现为
+     * 「上一步动作莫名失效」。下一次派发前在这个窗口内让路。
+     */
+    @Volatile
+    private var inflightUntilMs = 0L
 
     /**
      * 形态随机总开关（调试置 false 可复现精确回放）。
@@ -112,30 +135,66 @@ class GestureEngine {
     private fun px(v: Float): Float = v.coerceIn(0f, maxX.toFloat())
     private fun py(v: Float): Float = v.coerceIn(0f, maxY.toFloat())
 
-    /** @return true=系统确认完成；false=被取消/超时/服务失效 */
+    /** @return true=系统确认完成；false=被取消/超时/服务失效/已请求停止 */
     suspend fun dispatch(planned: PlannedGesture): Boolean {
-        val service = AutoClickService.live() ?: return false
+        if (stopPredicate()) {
+            RunLog.i("Gesture", "已请求停止，跳过本次手势派发")
+            return false
+        }
         return mutex.withLock {
+            // 上一手势超时后系统可能仍在执行：先让路，避免本次提交取消它。
+            val waitMs = inflightUntilMs - android.os.SystemClock.elapsedRealtime()
+            if (waitMs > 0) {
+                delay(waitMs.coerceAtMost(LATE_GESTURE_WAIT_MS))
+            }
+            if (stopPredicate()) return@withLock false
+            // v3.2.4：服务实例在临界区内重取。旧实现在 mutex 外 live()，若等待锁期间
+            // 无障碍服务被系统回收并重连，会拿着已失效的旧实例派发——失败且无归因。
+            val service = AutoClickService.live() ?: return@withLock false
+            if (stopPredicate()) return@withLock false
             val done = CompletableDeferred<Boolean>()
-            val submitted = service.dispatchGesture(
-                planned.description,
-                object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        done.complete(true)
-                    }
+            // dispatchGesture 在服务刚断开时可能抛 IllegalStateException / SecurityException。
+            val submitted = runCatching {
+                service.dispatchGesture(
+                    planned.description,
+                    object : AccessibilityService.GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            done.complete(true)
+                        }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        done.complete(false)
-                    }
-                },
-                null,
-            )
-            if (!submitted) return@withLock false
-            try {
-                withTimeout(planned.timeoutMs) { done.await() }
-            } catch (e: TimeoutCancellationException) {
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            done.complete(false)
+                        }
+                    },
+                    null,
+                )
+            }.getOrElse { e ->
+                RunLog.w("Gesture", "手势提交失败：${e.javaClass.simpleName}: ${e.message}")
                 false
             }
+            if (!submitted) return@withLock false
+            // withTimeoutOrNull 只把「本次等待超时」折成 null；外层协程取消仍以
+            // CancellationException 继续向上传播，不会被误报成普通派发失败。
+            val ok = runCatching {
+                withTimeoutOrNull(planned.timeoutMs) { done.await() }
+            }.getOrElse { e ->
+                if (e is kotlin.coroutines.cancellation.CancellationException) throw e
+                RunLog.w("Gesture", "等待手势回调异常：${e.javaClass.simpleName}: ${e.message}")
+                null
+            }
+            if (ok == null) {
+                val holdMs = planned.timeoutMs.coerceIn(0L, MAX_GESTURE_MS)
+                inflightUntilMs = android.os.SystemClock.elapsedRealtime() + holdMs
+                RunLog.w("Gesture", "等待回调超时（${planned.timeoutMs}ms）：系统可能仍在执行，下一次派发前让路")
+                return@withLock false
+            }
+            if (!ok) return@withLock false
+            if (stopPredicate()) {
+                // 已完成但用户此前已点停止：按失败上报，日志留证（不再继续消费该结果）。
+                RunLog.w("Gesture", "手势在停止请求之后才完成，按失败返回")
+                return@withLock false
+            }
+            true
         }
     }
 
@@ -347,6 +406,9 @@ class GestureEngine {
         const val MIN_SWIPE_MS = 10L
         const val MAX_GESTURE_MS = 60_000L
         const val TIMEOUT_MARGIN_MS = 5_000L
+
+        /** 超时遗留的在途手势，下一次派发前最多让路这么久（避免无限等待）。 */
+        private const val LATE_GESTURE_WAIT_MS = 1_500L
 
         /** 拟人微轨迹的最大单轴抖动像素（受控，避免点偏目标）。 */
         private const val HUMAN_JITTER_PX = 2f

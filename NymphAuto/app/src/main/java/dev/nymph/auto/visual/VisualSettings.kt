@@ -43,8 +43,13 @@ object VisualSettings {
         )
     }
 
-    fun save(ctx: Context, cfg: VisualConfig) {
-        prefs(ctx).edit()
+    /**
+     * v3.2.4：返回是否真正落盘。旧实现用 `apply()`（异步、永不报错），调用方
+     * `runCatching` 永远成功，UI 先变成新状态、重启后又回退，用户以为设置坏了。
+     * 设置项是小体量键值，`commit()` 的同步写磁盘开销可忽略，换取可判定的结果。
+     */
+    fun save(ctx: Context, cfg: VisualConfig): Boolean {
+        return prefs(ctx).edit()
             .putBoolean(K_ENABLED, cfg.enabled)
             .putBoolean(K_SCENE_DEBUG, cfg.sceneDebugEnabled)
             .putBoolean(K_TAP, cfg.tapEnabled)
@@ -52,6 +57,6 @@ object VisualSettings {
             .putBoolean(K_BADGE, cfg.stepBadgeEnabled)
             .putBoolean(K_PREVIEW, cfg.previewEnabled)
             .putBoolean(K_RESTRAINED, cfg.restrained)
-            .apply()
+            .commit()
     }
 }

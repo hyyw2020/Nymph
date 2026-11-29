@@ -144,6 +144,13 @@ class RunnerService : Service() {
         fun live(): RunnerService? = liveInstance
 
         /**
+         * v3.2.4：进程内「是否正在跑脚本」。供录制入口做互斥——录制与运行同时开启时，
+         * 双方都会截图/注入/抢浮层，帧里混入录制面板、无障碍事件互相污染。
+         * 只读快照；真正的启动互斥仍在 [onStartCommand] 的 ACTION_START 内。
+         */
+        fun isRunning(): Boolean = liveInstance?.state?.let { it != State.IDLE } == true
+
+        /**
          * ADR-075 裁决4 修复：建档取景态的抓帧回调无法随 Intent 跨 Binder 传递
          * （lambda 是 Compose 侧闭包），故以进程内静态变量中转，仅内存、不进 Script。
          */
@@ -239,6 +246,14 @@ class RunnerService : Service() {
     private val runToken = dev.nymph.auto.core.runner.RunToken()
 
     /**
+     * v3.2.4：手势停止谓词。停止/归还必须**立刻**让手势引擎停止派发，
+     * 不能只依赖取消协程——`dispatchGesture` 提交后系统仍在执行，取消只影响等待方。
+     * 新一轮开始时复位；暂停不复位也不置位（暂停只在动作之间生效）。
+     */
+    @Volatile
+    private var gestureStop = false
+
+    /**
      * 本次运行的 QuickJS 原生运行时（停止时中断 + 释放；null=内存引擎）。
      * v2.9.45：跨线程访问（主线程停止链路 / 脚本线程收尾 / completion 兜底），
      * 标 @Volatile 保证引用可见；真正的 native 销毁集中在脚本协程收尾完成，
@@ -248,6 +263,7 @@ class RunnerService : Service() {
 
     /** 脚本运行授权（三档权限，与 UI 询问同一存储）。 */
     private val grants by lazy { ScriptGrants(File(filesDir, "scripts")) }
+    @Volatile
     private var state: State = State.IDLE
         set(value) {
             field = value
@@ -359,6 +375,13 @@ class RunnerService : Service() {
                 if (state != State.IDLE) {
                     RunLog.w("Runner", "忽略启动请求：当前状态 ${state.name}（先停止再启动其它脚本）")
                     toast("脚本正在运行，请先停止后再启动其它脚本")
+                    return START_NOT_STICKY
+                }
+                // v3.2.4：录制与运行互斥。两者都会用无障碍截图/浮层，并行时帧会被
+                // 录制面板污染、事件会串到录制脚本里，且停止入口分不清该停谁。
+                if (RecordingService.liveActive) {
+                    RunLog.w("Runner", "忽略启动请求：录制进行中")
+                    toast("正在录制，请先停止录制再运行脚本")
                     return START_NOT_STICKY
                 }
                 val name = intent.getStringExtra(EXTRA_SCRIPT_NAME)
@@ -544,6 +567,8 @@ class RunnerService : Service() {
                 // 回放启动即强制关闭（幂等），保证截图帧里没有编辑器浮层。
                 CoordinatePicker.dismiss()
                 val gesture = GestureEngine()
+                gestureStop = false
+                gesture.setStopPredicate { gestureStop }
                 // 注入屏幕边界：手势坐标（含 jitter / 拟人抖动 / 贝塞尔控制点）
                 // 统一钳制在屏内，杜绝负 Path bounds 打断脚本（v2.2.0 真机修复）。
                 gesture.setScreenBounds(f.width, f.height)
@@ -1295,6 +1320,7 @@ class RunnerService : Service() {
      */
     private fun handover() {
         RunLog.i("Runner", "归还连接：停止采集与注入，回 IDLE")
+        gestureStop = true
         // v2.9.46：先让旧会话失效，旧协程收尾的字段写会被守卫跳过；随后用户可立刻
         // 开启新一轮，不会被这次收尾破坏。资源释放仍在旧协程 finally 里无条件完成。
         runToken.invalidate()
@@ -1326,6 +1352,7 @@ class RunnerService : Service() {
 
     private fun stopAll() {
         RunLog.i("Runner", "停止运行并关闭悬浮球")
+        gestureStop = true
         // v2.9.46：先失效旧会话，旧收尾的字段提交全部跳过，允许立即重新运行。
         runToken.invalidate()
         movePhase(dev.nymph.auto.core.runner.ConnectionState.Event.Release)
