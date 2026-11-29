@@ -5,6 +5,7 @@ import android.os.Build
 import dev.nymph.auto.core.log.RunLog
 import dev.nymph.auto.core.vision.ImageFinder
 import dev.nymph.auto.core.vision.ImageMask
+import dev.nymph.auto.vision.StructMatcher
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.FileOutputStream
@@ -387,12 +388,17 @@ class VisionPipeline(
                 // 是下面的 ImageMask.suppress，而它仅在 maskRects 非空时可能触发。
                 // 无掩码规则直接只读共享 pickFrame，省掉每规则一份整帧 IntArray 复制
                 // （1080×2400 ≈ 10MB/份，10 条规则即每帧省约 100MB 分配）。
+                val template = decodeTemplate(spec.templateB64) ?: return@map null
+                // v3.2.3：结构引擎只回答「特征还在不在」，不产生落点，也不需要整帧
+                // 副本/掩码。放在 COPY 之前，避免为一次结构判分再分配 10MB 级数组。
+                if (spec.matchEngine == dev.nymph.auto.core.model.MatchEngine.STRUCT) {
+                    return@map structMatch(spec, pickFrame, template, turns)
+                }
                 val screen = if (spec.maskRects.isEmpty()) {
                     pickFrame
                 } else {
                     ImageFinder.Image(pickFrame.width, pickFrame.height, pickFrame.argb.copyOf())
                 }
-                val template = decodeTemplate(spec.templateB64) ?: return@map null
                 val ft = dev.nymph.auto.core.vision.ImageFilters.apply(template, spec.filters)
                 val roi = dev.nymph.auto.core.vision.RoiExpr.resolveRegion(spec.region)
                 // 先在未抑制的副本上跑一次，拿到全局最佳窗口位置。
@@ -459,6 +465,57 @@ class VisionPipeline(
         } finally {
             // 帧由 VisionPipeline 缓存持有（见 frame()），此处不回收
         }
+    }
+
+    /**
+     * v3.2.3：结构匹配分支（opt-in，只判存在性）。
+     *
+     * 与 NCC 的语义差异（必须在日志/UI 讲清）：
+     *  - 只回答「该特征是否还在」，**不产生落点**（cx/cy = -1）。调用方只允许把它
+     *    用在非锚点合取特征上（ScriptRunner 侧强制锚点 NCC）；
+     *  - 忽略 maskRects；带 filters 的 spec 直接 fail-closed —— ORB 在灰度图上工作，
+     *    静默忽略滤镜会让用户以为滤镜生效，静默改走 NCC 又违背 opt-in 语义；
+     *  - 先按 ROI 裁查询图，不在 1080p 整帧上跑 ORB（耗时/功耗不可接受）。
+     */
+    private suspend fun structMatch(
+        spec: TemplateSpec,
+        frame: ImageFinder.Image,
+        template: ImageFinder.Image,
+        turns: Int,
+    ): TemplateMatch {
+        fun miss(score: Double) = TemplateMatch(
+            present = false, score = score,
+            cxPx = -1, cyPx = -1,
+            frameW = frame.width, frameH = frame.height,
+            geometryOk = true, orientationTurns = turns,
+        )
+        if (spec.filters.isNotEmpty()) {
+            RunLog.w("Vision", "STRUCT 不支持滤镜，按未命中处理（请改用 NCC 或去掉滤镜）")
+            return miss(-1.0)
+        }
+        val roi = dev.nymph.auto.core.vision.RoiExpr.resolveRegion(spec.region)
+        val l = (roi.leftPct / 100.0 * frame.width).toInt().coerceIn(0, frame.width - 1)
+        val t = (roi.topPct / 100.0 * frame.height).toInt().coerceIn(0, frame.height - 1)
+        val r = (roi.rightPct / 100.0 * frame.width).toInt().coerceIn(l + 1, frame.width)
+        val b = (roi.bottomPct / 100.0 * frame.height).toInt().coerceIn(t + 1, frame.height)
+        val cw = r - l
+        val ch = b - t
+        // 结构匹配需要足够纹理；裁剪区过小直接判未命中，不去做一次注定失败的特征提取。
+        if (cw < MIN_STRUCT_SIDE || ch < MIN_STRUCT_SIDE) return miss(-1.0)
+        val crop = IntArray(cw * ch)
+        for (y in 0 until ch) {
+            System.arraycopy(frame.argb, (t + y) * frame.width + l, crop, y * cw, cw)
+        }
+        val score100 = StructMatcher.score(
+            template.argb, template.width, template.height, crop, cw, ch,
+        )
+        return TemplateMatch(
+            present = score100 >= spec.minSimilar,
+            score = (score100 / 100.0).coerceIn(0.0, 1.0),
+            cxPx = -1, cyPx = -1,
+            frameW = frame.width, frameH = frame.height,
+            geometryOk = true, orientationTurns = turns,
+        )
     }
 
     /**
@@ -688,6 +745,9 @@ class VisionPipeline(
 
         /** 帧复用窗口：同一动作内的连续识别共享一帧。 */
         private const val FRAME_TTL_MS = 400L
+
+        /** v3.2.3：结构匹配（ORB）允许的最小查询边；更小的框没有足够纹理，直接判定未命中。 */
+        private const val MIN_STRUCT_SIDE = 24
     }
 }
 

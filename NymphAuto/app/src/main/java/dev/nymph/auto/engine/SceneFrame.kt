@@ -44,6 +44,12 @@ data class TemplateSpec(
     val evidenceStreak: Int = 3,
     /** v2.9.32：拾取时方向（Surface.ROTATION_*）。0 且尺寸为横屏时按尺寸推断。 */
     val pickRotation: Int = 0,
+    /**
+     * v3.2.3：该模板的判分引擎。默认 NCC，老脚本零回归。
+     * STRUCT 只回答「特征是否仍在场」，结果不参与落点计算（cx/cy 为 -1）。
+     */
+    val matchEngine: dev.nymph.auto.core.model.MatchEngine =
+        dev.nymph.auto.core.model.MatchEngine.NCC,
 )
 
 /**

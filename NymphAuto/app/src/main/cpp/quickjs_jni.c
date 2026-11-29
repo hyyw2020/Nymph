@@ -3,7 +3,7 @@
  *
  * 对应 Kotlin 类 dev.nymph.auto.runner.QuickJsNative 的 external 方法：
  *   create(callback) / destroy / eval / setVar / setGlobal / setVarsObject
- *   / syncVars / reset / interrupt
+ *   / syncVars / reset / interrupt / clearInterrupt
  *
  * 设计约定：
  * - 每个 create() 返回一个独立 JSRuntime + JSContext 指针（opaque jlong），
@@ -17,6 +17,12 @@
  * - 单线程使用约定：同一 context 的 JNI 方法必须从同一线程调用（执行器串行调度）；
  *   interrupt() 可从其他线程调用，内部用原子标志 + JS_SetInterruptHandler 实现
  *   指令级中断（停止按钮语义）。
+ * - v3.2.3：runtime 允许跨线程使用（创建在主线程、eval 在 nymph-script 线程）。
+ *   QuickJS 的栈溢出保护依赖「创建时记录的栈顶」，跨线程时两栈地址区间不同，
+ *   必须在每次 eval 前调用 JS_UpdateStackTop() 重算，否则每次 JS 调用都会
+ *   误判 stack overflow（或保护失效）。中断标志也不再由 eval 入口无条件清零：
+ *   「检查停止 + 清零」由 Kotlin 侧在互斥区内完成，避免停止请求在 eval 开始的
+ *   瞬间被吞掉。
  */
 
 #include <jni.h>
@@ -27,6 +33,10 @@
 #include "quickjs/quickjs.h"
 
 #define NymphCtxSig 0x4E594D43u /* 'NYMC' */
+
+/* 单次 eval 允许执行的 Promise 微任务上限：防御永不收敛的 then 链占死脚本线程。
+ * 正常脚本的微任务量在个位到百位，1 万已是极宽余量。 */
+#define MAX_PENDING_JOBS 10000
 
 typedef struct {
     uint32_t sig;
@@ -286,7 +296,10 @@ Java_dev_nymph_auto_runner_QuickJsNative_eval(JNIEnv *env, jclass clazz,
     NymphCtx *nc = nc_of(ptr);
     if (!nc || !code) return (*env)->NewStringUTF(env, "{\"__nymph_error__\":\"context gone\"}");
     nc->env = env;
-    __atomic_store_n(&nc->interrupt, 0, __ATOMIC_SEQ_CST);
+    /* v3.2.3：eval 可能跑在非创建线程（nymph-script）。QuickJS 的栈溢出保护用
+     * 「创建时记录的栈顶」做上界，跨线程时两段栈地址区间不同：不重算会误报
+     * stack overflow（或让保护完全失效）。每次进入 eval 前按当前线程栈重算一次。 */
+    JS_UpdateStackTop(nc->rt);
 
     const char *src = (*env)->GetStringUTFChars(env, code, NULL);
     if (!src) return (*env)->NewStringUTF(env, "{\"__nymph_error__\":\"bad source\"}");
@@ -294,15 +307,42 @@ Java_dev_nymph_auto_runner_QuickJsNative_eval(JNIEnv *env, jclass clazz,
 
     JSValue result = JS_Eval(nc->ctx, src, len, "<nymph>", JS_EVAL_TYPE_GLOBAL);
 
-    /* 跑完 pending job（Promise 微任务） */
+    /* v3.2.3：跑完 pending job（Promise 微任务），异常与预算都不再静默。
+     * JS_ExecutePendingJob 的三态：0=队列空，1=执行成功，<0=该微任务抛异常。
+     * 旧实现只判 >0，负值直接退出循环 → Promise 里的失败被吞，脚本看起来「成功」。 */
+    char *job_err = NULL;
     if (!JS_IsException(result)) {
         JSContext *pctx = NULL;
-        while (JS_ExecutePendingJob(nc->rt, &pctx) > 0) {
+        int jobs = 0;
+        for (;;) {
+            int r = JS_ExecutePendingJob(nc->rt, &pctx);
+            if (r == 0) break;
+            if (r < 0) {
+                job_err = exc_to_text(pctx ? pctx : nc->ctx);
+                break;
+            }
+            if (++jobs >= MAX_PENDING_JOBS) {
+                job_err = json_escape("微任务超过执行预算（可能存在永不结束的 Promise 链）");
+                break;
+            }
         }
     }
 
     jstring out;
-    if (JS_IsException(result)) {
+    if (job_err) {
+        /* 主表达式成功但微任务失败：整体按失败上报，绝不吞掉异步错误。 */
+        JS_FreeValue(nc->ctx, result);
+        size_t n = strlen(job_err) + 32;
+        char *buf = (char *)malloc(n);
+        if (buf) {
+            snprintf(buf, n, "{\"__nymph_error__\":%s}", job_err);
+            out = (*env)->NewStringUTF(env, buf);
+            free(buf);
+        } else {
+            out = (*env)->NewStringUTF(env, "{\"__nymph_error__\":\"oom\"}");
+        }
+        free(job_err);
+    } else if (JS_IsException(result)) {
         char *esc = exc_to_text(nc->ctx);
         if (esc) {
             size_t n = strlen(esc) + 32;
@@ -448,6 +488,8 @@ Java_dev_nymph_auto_runner_QuickJsNative_reset(JNIEnv *env, jclass clazz,
     if (!nc->ctx) return; /* 运行期不应发生；下一次调用会报 context gone */
     JS_SetContextOpaque(nc->ctx, nc);
     JS_SetMemoryLimit(nc->rt, 64u * 1024u * 1024u);
+    /* reset 与 eval 一样可能发生在脚本线程：prelude 里的 JS_Eval 也要按当前栈重算。 */
+    JS_UpdateStackTop(nc->rt);
     install_prelude(nc);
 }
 
@@ -459,4 +501,16 @@ Java_dev_nymph_auto_runner_QuickJsNative_interrupt(JNIEnv *env, jclass clazz,
     NymphCtx *nc = nc_of(ptr);
     if (!nc) return;
     __atomic_store_n(&nc->interrupt, 1, __ATOMIC_SEQ_CST);
+}
+
+/* v3.2.3：清除上一轮遗留的中断标志。
+ * 由 Kotlin 侧在「检查停止 + 清零」的同一互斥区内调用。eval 入口不再自行清零——
+ * 旧实现里「停止请求刚好在 eval 开头到达」会被入口清零吞掉，while(true) 再也停不下来。 */
+JNIEXPORT void JNICALL
+Java_dev_nymph_auto_runner_QuickJsNative_clearInterrupt(JNIEnv *env, jclass clazz,
+                                                        jlong ptr) {
+    (void)env; (void)clazz;
+    NymphCtx *nc = nc_of(ptr);
+    if (!nc) return;
+    __atomic_store_n(&nc->interrupt, 0, __ATOMIC_SEQ_CST);
 }

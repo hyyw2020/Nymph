@@ -17,6 +17,7 @@ import dev.nymph.auto.core.model.Condition
 import dev.nymph.auto.core.model.ConditionKind
 import dev.nymph.auto.core.model.ListOrder
 import dev.nymph.auto.core.model.LoopPolicy
+import dev.nymph.auto.core.model.MatchEngine
 import dev.nymph.auto.core.model.Region
 import dev.nymph.auto.core.model.SceneClickResolution
 import dev.nymph.auto.core.model.SceneFiringState
@@ -108,6 +109,22 @@ class ScriptRunner(
      * 「为什么没点」。onLog 仍逐帧记录，去重只针对面向用户的 onAbnormal 出口。
      */
     private val loudSkipLastAtMs = HashMap<String, Long>()
+
+    /**
+     * v3.2.3：同组派发的平台上限改用系统实测值。
+     *
+     * 旧实现写死 10 stroke / 60s；不同 OEM、折叠屏、车机的手势上限并不一致，
+     * 写死值要么过于保守（能发的被降级），要么过于乐观（发出去被系统拒）。
+     * getMax* 在异常环境退回编译期常量，保证行为不劣于旧版。
+     */
+    private fun maxStrokeCount(): Int = runCatching {
+        android.accessibilityservice.GestureDescription.getMaxStrokeCount()
+    }.getOrDefault(dev.nymph.auto.core.runner.GroupDispatch.MAX_STROKES)
+
+    private fun maxGestureDurationMs(): Long = runCatching {
+        android.accessibilityservice.GestureDescription.getMaxGestureDuration().toLong()
+    }.getOrDefault(dev.nymph.auto.core.runner.GroupDispatch.MAX_GESTURE_MS)
+
     private fun failLoudSkip(key: String, msg: String) {
         val now = android.os.SystemClock.elapsedRealtime()
         val last = loudSkipLastAtMs[key] ?: Long.MIN_VALUE
@@ -516,7 +533,7 @@ class ScriptRunner(
             evidence.add(ev)
             ruleSpecStart.add(specs.size)
             val isCombine = gate.kind == ConditionKind.COMBINE
-            templates.forEach { t ->
+            templates.forEachIndexed { ti, t ->
                 specs.add(
                     TemplateSpec(
                         templateB64 = t.imageData,
@@ -538,6 +555,9 @@ class ScriptRunner(
                         convergedRoi = evRoi,
                         evidenceStreak = ev.streak,
                         pickRotation = rule.pickRotation,
+                        // v3.2.3：第 0 条是锚点（决定落点/几何基准），STRUCT 无位置
+                        // → 锚点恒走 NCC；其余合取子特征按自身 matchEngine 判分。
+                        matchEngine = if (isCombine && ti > 0) t.matchEngine else MatchEngine.NCC,
                     ),
                 )
             }
@@ -902,7 +922,15 @@ class ScriptRunner(
                             val batchByIndex = pending.associateBy { it.pIdx }
                             for (batch in dev.nymph.auto.core.runner.GroupDispatch.plan(commands)) {
                                 if (batch.simultaneous) {
-                                    when (dev.nymph.auto.core.runner.GroupDispatch.validate(batch)) {
+                                    // v3.2.3：上限用系统实测值，不再只信编译期常量 10/60s。
+                                    // 旧设备/折叠屏的 stroke 上限可能不同；getMax* 失败时退回常量。
+                                    when (
+                                        dev.nymph.auto.core.runner.GroupDispatch.validate(
+                                            batch,
+                                            maxStrokes = maxStrokeCount(),
+                                            maxGestureMs = maxGestureDurationMs(),
+                                        )
+                                    ) {
                                         dev.nymph.auto.core.runner.GroupDispatch.Reject.NONE -> {
                                             val ok = gesture.dispatchBatch(batch.commands)
                                             if (!ok) {

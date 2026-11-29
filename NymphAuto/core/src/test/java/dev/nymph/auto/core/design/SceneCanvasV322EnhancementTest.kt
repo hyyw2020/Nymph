@@ -2,6 +2,7 @@
 package dev.nymph.auto.core.design
 
 import dev.nymph.auto.core.model.Combine
+import dev.nymph.auto.core.model.MatchEngine
 import dev.nymph.auto.core.model.Region
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -19,7 +20,7 @@ class SceneCanvasV322EnhancementTest {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    private fun feat(id: String, engine: SceneCanvas.MatchEngine = SceneCanvas.MatchEngine.NCC) =
+    private fun feat(id: String, engine: MatchEngine = MatchEngine.NCC) =
         SceneCanvas.CanvasFeature(
             id = id, label = id, region = Region(5.0, 5.0, 25.0, 25.0),
             similarity = 88, templateKey = "feat:$id", matchEngine = engine,
@@ -68,12 +69,32 @@ class SceneCanvasV322EnhancementTest {
     // ---- ④ 匹配引擎默认 NCC ----
     @Test
     fun `matchEngine默认NCC且结构引擎可显式opt-in`() {
-        assertEquals(SceneCanvas.MatchEngine.NCC, feat("f1").matchEngine)
-        assertEquals(SceneCanvas.MatchEngine.STRUCT, feat("f1", SceneCanvas.MatchEngine.STRUCT).matchEngine)
+        assertEquals(MatchEngine.NCC, feat("f1").matchEngine)
+        assertEquals(MatchEngine.STRUCT, feat("f1", MatchEngine.STRUCT).matchEngine)
         // 老脚本 JSON 无 matchEngine 字段 → 反序列化为默认 NCC
         val legacy = "{\"id\":\"f1\",\"region\":{},\"templateKey\":\"feat:f1\"}"
         val decoded = json.decodeFromString<SceneCanvas.CanvasFeature>(legacy)
-        assertEquals(SceneCanvas.MatchEngine.NCC, decoded.matchEngine)
+        assertEquals(MatchEngine.NCC, decoded.matchEngine)
+    }
+
+    // ---- ④-b v3.2.3：引擎字段真正进入编译产物（而非只存在于画布数据里） ----
+    @Test
+    fun `子特征引擎写入Condition而锚点恒为NCC`() {
+        val canvas = SceneCanvas(
+            widthPx = 1080, heightPx = 1920,
+            features = listOf(
+                feat("f1", MatchEngine.STRUCT), // 首个有效特征 = 锚点
+                feat("f2", MatchEngine.STRUCT),
+            ),
+            points = listOf(SceneCanvas.CanvasPoint(id = "p1", x = 50.0, y = 50.0)),
+        )
+        val actions = canvas.compileToActions(mapOf("feat:f1" to "B1", "feat:f2" to "B2"))
+        assertEquals(1, actions.size)
+        val gate = actions[0].condition!!
+        assertEquals(2, gate.children.size)
+        // 锚点决定落点 → 运行时恒 NCC；子特征保留用户选择。
+        assertEquals(MatchEngine.NCC, gate.children[0].matchEngine)
+        assertEquals(MatchEngine.STRUCT, gate.children[1].matchEngine)
     }
 
     // ---- 零回归：老画布无 points 时仍降级单 TAP ----

@@ -22,7 +22,9 @@ SKIP_DIRS = {'.git', 'build', '.gradle', '.kotlin', '.idea', 'node_modules',
 SKIP_EXT = {'.apk', '.jks', '.keystore', '.p12', '.pfx', '.so', '.onnx',
             '.bin', '.zip', '.idsig', '.class'}
 SENSITIVE_NAMES = ('gitee_token', 'github_token', 'sign_', 'sign_env',
-                   'git-credentials', 'credentials', 'token')
+                   'git-credentials', 'credentials', 'token',
+                   # v3.2.3：机器相关的 SDK 路径，不进源码包（旧包曾带出 /opt/android-sdk）。
+                   'local.properties')
 # ADR-076 / 阶段2 P0-4：交付清单随包同步；从 /workspace 按原名纳入包内 docs/。
 EXTRA_DOCS = [
     '/workspace/v3.1.4_取帧契约收口_交付清单.md',

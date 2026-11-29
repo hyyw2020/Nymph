@@ -51,4 +51,12 @@ object QuickJsNative {
 
     /** 指令级中断（停止按钮）。 */
     external fun interrupt(ptr: Long)
+
+    /**
+     * 清除上一轮遗留的中断标志。
+     *
+     * v3.2.3：eval 入口不再自行清零（旧实现会吞掉「停止请求恰好落在 eval 开头」的竞态）。
+     * 调用方必须在与 [interrupt] 相同的互斥区内、先确认未停止再清零。
+     */
+    external fun clearInterrupt(ptr: Long)
 }

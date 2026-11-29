@@ -2,15 +2,33 @@ package dev.nymph.auto.engine
 
 import android.graphics.Rect
 import android.os.Build
+import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
  * 节点查找：不依赖截图的识别通道（全版本 Android 8+ 可用）。
  *
  * 能力对齐自动精灵「点击节点 / 出现节点 / 点击文字」：
  *  - id / class / text / depth 组合条件
- *  - 支持跨窗口（系统状态栏、悬浮窗、分屏、系统弹窗、输入法）—— flags 已配 FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+ *  - 支持跨窗口（系统状态栏、悬浮窗、分屏、系统弹窗、输入法）—— flags 已配
+ *    FLAG_RETRIEVE_INTERACTIVE_WINDOWS
  *  - 节点直接点击（被遮挡时也可点，对应自动精灵的"节点直接点击模式"）
+ *
+ * ## 节点生命周期（v3.2.3，借用语义）
+ *
+ * `rootInActiveWindow()` 与每次 `getChild()` 都返回**调用方拥有的** AccessibilityNodeInfo，
+ * 不用必须 `recycle()` 归还给无障碍框架的对象池（API 26–32 是真实池化；33+ 为 no-op）。
+ * 旧实现整条 DFS 从不回收：场景驱动每帧拉一棵树，长跑时 native peer 持续累积，
+ * 大树界面（系统设置 / 游戏助手 / 多窗口）会表现为 RSS 缓升直至服务被系统杀。
+ *
+ * 本类统一三条纪律，禁止绕过：
+ *  1. 入口一律 `withRoot { }`，根节点在 finally 回收；
+ *  2. 子节点遍历一律 `forEachChild(node) { }`，子节点在每轮 finally 回收；
+ *  3. 任何 `AccessibilityNodeInfo` 都不得逃出本类——对外只返回纯数据 [NodeHit]。
+ *
+ * 唯一例外是 [clickInTree] 里沿 parent 链上溯：每取到 next 后立刻释放当前节点。
  */
 class NodeFinder {
 
@@ -21,24 +39,23 @@ class NodeFinder {
         depthMin: Int,
         depthMax: Int,
     ): NodeHit? {
-        val root = AutoClickService.live()?.rootInActiveWindow() ?: return null
         val ids = id.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
         val classes = className.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
         val texts = text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-        return dfs(root, 0, ids, classes, texts, depthMin, depthMax)
+        return withRoot { root -> dfs(root, 0, ids, classes, texts, depthMin, depthMax) }
     }
 
     /** 按文本查找（"点击文字"的节点兜底通道，OCR 不可用时降级）。 */
-    fun findByText(text: String, regex: Boolean): NodeHit? {
-        val root = AutoClickService.live()?.rootInActiveWindow() ?: return null
+    fun findByText(text: String, regex: Boolean): NodeHit? = withRoot { root ->
         if (regex) {
             // v2.9.35：正则模式必须直接用 re.matches 逐节点匹配，禁止用正则源串
             // 做字面 contains 预过滤（含 \d .* | 等元字符时恒不匹配）；编译失败
             // 显式返回 null，绝不降级为字面包含（静默切换语义无从排查）。
-            val re = runCatching { Regex(text) }.getOrNull() ?: return null
-            return dfs(root, 0, emptyList(), emptyList(), emptyList(), 0, 0, textRegex = re)
+            val re = runCatching { Regex(text) }.getOrNull() ?: return@withRoot null
+            dfs(root, 0, emptyList(), emptyList(), emptyList(), 0, 0, textRegex = re)
+        } else {
+            dfs(root, 0, emptyList(), emptyList(), listOf(text), 0, 0)
         }
-        return dfs(root, 0, emptyList(), emptyList(), listOf(text), 0, 0)
     }
 
     private fun dfs(
@@ -67,47 +84,66 @@ class NodeFinder {
             val (cx, cy) = node.centerInScreen()
             return NodeHit(cx, cy, txt, viewId, cls, depth)
         }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            dfs(child, depth + 1, ids, classes, texts, depthMin, depthMax, textRegex)?.let { return it }
+        var found: NodeHit? = null
+        forEachChild(node) { child ->
+            found = dfs(child, depth + 1, ids, classes, texts, depthMin, depthMax, textRegex)
+            found != null
         }
-        return null
+        return found
     }
 
     /** 点击节点（优先 ACTION_CLICK；被遮挡时退回强制坐标点击）。 */
-    fun click(hit: NodeHit, direct: Boolean): Boolean {
-        val root = AutoClickService.live()?.rootInActiveWindow() ?: return false
-        val target = locate(root, hit) ?: return false
-        if (!direct) {
-            if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-            var p: AccessibilityNodeInfo? = target
+    fun click(hit: NodeHit, direct: Boolean): Boolean =
+        withRoot { root -> clickInTree(root, hit, direct) } ?: false
+
+    private fun clickInTree(
+        node: AccessibilityNodeInfo,
+        hit: NodeHit,
+        direct: Boolean,
+    ): Boolean {
+        if (matches(node, hit)) {
+            if (direct) return false
+            if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            // parent 链：每层都是独立实例，取到 next 后立刻归还当前层。
+            var p = runCatching { node.parent }.getOrNull()
             while (p != null) {
-                if (p.isClickable && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-                p = p.parent
+                val cur = p
+                p = runCatching { cur.parent }.getOrNull()
+                val clicked = try {
+                    cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } finally {
+                    recycle(cur)
+                }
+                if (clicked) return true
             }
+            return false
         }
-        return false
+        var clicked = false
+        forEachChild(node) { child ->
+            clicked = clickInTree(child, hit, direct)
+            clicked
+        }
+        return clicked
     }
 
-    private fun locate(node: AccessibilityNodeInfo, hit: NodeHit): AccessibilityNodeInfo? {
-        if ((node.viewIdResourceName.orEmpty() == hit.viewId) &&
+    private fun matches(node: AccessibilityNodeInfo, hit: NodeHit): Boolean =
+        node.viewIdResourceName.orEmpty() == hit.viewId &&
             (node.text?.toString() ?: node.contentDescription?.toString().orEmpty()) == hit.text
-        ) return node
-        for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { locate(it, hit)?.let { found -> return found } }
-        }
-        return null
-    }
 
     /** 向当前聚焦输入框写入文本（IME 不可用时的降级输入）。 */
-    fun setText(text: String): Boolean {
-        val root = AutoClickService.live()?.rootInActiveWindow() ?: return false
-        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        val args = android.os.Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+    fun setText(text: String): Boolean = withRoot { root ->
+        val focus = runCatching {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull() ?: return@withRoot false
+        try {
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } finally {
+            if (focus !== root) recycle(focus)
         }
-        return focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-    }
+    } ?: false
 
     // ------------------------------------------------------------ 命中预览（裁定阶段 1.5）
 
@@ -131,17 +167,28 @@ class NodeFinder {
         val frame = service.frame() ?: return null
         val cx = x.coerceIn(0, frame.width - 1)
         val cy = y.coerceIn(0, frame.height - 1)
-        val roots = mutableListOf<AccessibilityNodeInfo>()
-        service.rootInActiveWindow()?.let { roots += it }
+        // 多窗口根集合：用 identity 去重，避免同一实例被回收两次。
+        val roots = Collections.newSetFromMap(
+            IdentityHashMap<AccessibilityNodeInfo, Boolean>(),
+        )
+        runCatching { service.rootInActiveWindow() }.getOrNull()?.let { roots += it }
         runCatching { service.windows }.getOrNull()?.forEach { w ->
-            w.root?.let { roots += it }
+            runCatching { w.root }.getOrNull()?.let { roots += it }
         }
-        // 活动根 → 列表顺序 → 反序（覆盖两种 z-order 约定）
-        val ordered = roots + roots.reversed()
-        for (root in ordered) {
-            smallestAt(root, cx, cy, frame.width, frame.height)?.let { return it.first }
+        if (roots.isEmpty()) return null
+        val ordered = roots.toList()
+        try {
+            // 活动根 → 列表顺序 → 反序（覆盖两种 z-order 约定）
+            for (pass in 0..1) {
+                val seq = if (pass == 0) ordered else ordered.asReversed()
+                for (root in seq) {
+                    smallestAt(root, cx, cy, frame.width, frame.height)?.let { return it.first }
+                }
+            }
+            return null
+        } finally {
+            ordered.forEach { recycle(it) }
         }
-        return null
     }
 
     /** @return (命中节点, 面积) 或 null；同层取面积最小者。 */
@@ -169,10 +216,10 @@ class NodeFinder {
                 0,
             ) to area
         }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val cand = smallestAt(child, x, y, w, h) ?: continue
-            if (best == null || cand.second < best.second) best = cand
+        forEachChild(node) { child ->
+            val cand = smallestAt(child, x, y, w, h)
+            if (cand != null && (best == null || cand.second < best!!.second)) best = cand
+            false
         }
         return best
     }
@@ -197,15 +244,58 @@ class NodeFinder {
         // NoSuchMethodError（被 runCatching 吞掉，但异常构造本身很贵），
         // 大节点树页面上探测耗时可放大数倍；这里按真实 API 级别设门限。
         if (Build.VERSION.SDK_INT < 34) return 0
-        val root = AutoClickService.live()?.rootInActiveWindow() ?: return 0
-        var count = 0
-        fun walk(n: AccessibilityNodeInfo) {
-            // 保留 runCatching：个别 OEM 会在自家 ROM 上裁剪/替换该实现。
-            val sensitive = runCatching { n.isAccessibilityDataSensitive }.getOrDefault(false)
-            if (sensitive) count++
-            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
+        val counted = withRoot { root ->
+            var count = 0
+            fun walk(n: AccessibilityNodeInfo) {
+                // 保留 runCatching：个别 OEM 会在自家 ROM 上裁剪/替换该实现。
+                val sensitive = runCatching { n.isAccessibilityDataSensitive }.getOrDefault(false)
+                if (sensitive) count++
+                forEachChild(n) { child ->
+                    walk(child)
+                    false
+                }
+            }
+            walk(root)
+            count
         }
-        walk(root)
-        return count
+        return counted ?: 0
+    }
+
+    // ------------------------------------------------------------ 生命周期工具
+
+    /** 持有一个根节点并在出口归还；`block` 内不得把节点带出（对外只给 NodeHit）。 */
+    private inline fun <T> withRoot(block: (AccessibilityNodeInfo) -> T?): T? {
+        val root = runCatching {
+            AutoClickService.live()?.rootInActiveWindow()
+        }.getOrNull() ?: return null
+        return try {
+            block(root)
+        } finally {
+            recycle(root)
+        }
+    }
+
+    /** 唯一允许出现 `getChild` 的地方：子节点在每轮 finally 归还。返回 true 表示停止遍历。 */
+    private inline fun forEachChild(
+        node: AccessibilityNodeInfo,
+        block: (AccessibilityNodeInfo) -> Boolean,
+    ) {
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            val stop = try {
+                block(child)
+            } finally {
+                recycle(child)
+            }
+            if (stop) return
+        }
+    }
+
+    /** API 26–32 归还对象池；33+ 为 no-op。任何回收异常都不得影响脚本流程。 */
+    @Suppress("DEPRECATION")
+    private fun recycle(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        runCatching { node.recycle() }
     }
 }

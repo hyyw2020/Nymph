@@ -7,6 +7,7 @@ import dev.nymph.auto.core.model.Combine
 import dev.nymph.auto.core.model.Condition
 import dev.nymph.auto.core.model.ConditionKind
 import dev.nymph.auto.core.model.CoordUnit
+import dev.nymph.auto.core.model.MatchEngine
 import dev.nymph.auto.core.model.Region
 import dev.nymph.auto.core.model.SceneRule
 import dev.nymph.auto.core.model.Script
@@ -197,13 +198,6 @@ data class SceneCanvas(
         val matchEngine: MatchEngine = MatchEngine.NCC,
     )
 
-    /** 特征框匹配引擎（v3.2.2）。默认 NCC 保证零回归；STRUCT 需用户显式单选。 */
-    @Serializable
-    enum class MatchEngine {
-        NCC,    // 灰度模板匹配（默认，与历史一致）
-        STRUCT, // ORB 关键点 + BFMatcher + RANSAC 单应（opt-in）
-    }
-
     /** 该画布是否已有可用底图。 */
     fun hasBackground(): Boolean = backgroundKey.isNotBlank()
 
@@ -252,12 +246,16 @@ data class SceneCanvas(
         //   任一叶子引用的特征无有效模板、或子组为空 → 返回 null → 整条 fail-closed 不派发，
         //   绝不静默降级成「部分满足即触发」。
         val featureById = validFeatures.associate { (f, b64) -> f.id to (f to b64) }
-        fun leafCondition(f: CanvasFeature, b64: String) = Condition(
+        fun leafCondition(f: CanvasFeature, b64: String, forceNcc: Boolean = false) = Condition(
             kind = ConditionKind.APPEAR_IMAGE,
             imageData = b64,
             imageSimilarity = f.similarity.coerceIn(1, 100),
             region = f.region,
             repeatCheckUntilOk = false,
+            // v3.2.3：引擎随子特征落盘（STRUCT 只用于「还在不在」，不产生落点）。
+            // 锚点决定点击位置，STRUCT 无位置信息 → 编译期就把锚点钉死为 NCC，
+            // 保证「落盘数据」与「运行时实际引擎」一致，不留语义漂移。
+            matchEngine = if (forceNcc) MatchEngine.NCC else f.matchEngine,
         )
         fun buildGate(group: LogicGroup): Condition? {
             if (group.children.isEmpty()) return null
@@ -267,7 +265,7 @@ data class SceneCanvas(
                     term.group != null -> buildGate(term.group) ?: return null
                     term.featureId.isNotBlank() -> {
                         val (f, b64) = featureById[term.featureId] ?: return null
-                        leafCondition(f, b64)
+                        leafCondition(f, b64, forceNcc = f.id == anchor.id)
                     }
                     else -> return null
                 }
@@ -287,7 +285,9 @@ data class SceneCanvas(
                 kind = ConditionKind.COMBINE,
                 combine = combine,
                 runCountLimit = minCount,
-                children = validFeatures.map { (f, b64) -> leafCondition(f, b64) },
+                children = validFeatures.map { (f, b64) ->
+                    leafCondition(f, b64, forceNcc = f.id == anchor.id)
+                },
             )
         }
         if (gateCondition == null) return emptyList()
@@ -306,6 +306,9 @@ data class SceneCanvas(
             locMaxDeviationPct = MAX_DEV_PCT,
             // 默认 ON_APPEAR / cooldown=0 / mutexGroup=null ——不设互斥组，
             // 避免 planSceneFiringStateful 的同组压制把多点位合成一条。
+            // v3.2.3：锚点决定落点，STRUCT 无位置信息 → 锚点恒用 NCC（引擎字段仅
+            // 供合取子特征使用，见 SceneBoard/leafCondition）。
+            matchEngine = MatchEngine.NCC,
         )
 
         // S3 编译形状（ADR-074 确认 3）：N 条顶层 Action 里只有第 1 条挂 COMBINE 合取门控

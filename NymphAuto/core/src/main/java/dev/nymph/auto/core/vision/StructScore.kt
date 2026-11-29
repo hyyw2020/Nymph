@@ -26,6 +26,24 @@ import kotlin.math.sqrt
 object StructScore {
 
     /**
+     * v3.2.3：结构匹配的最小可信观测门控。
+     *
+     * 4 对匹配点就能**精确**拟合一个单应（自由度恰好用满），此时 inlierRatio = 1.0，
+     * 公式会给出接近满分——但那是拟合噪声，不是识别。小模板（5 个关键点、4 个内点）
+     * 曾会算出 ~89 分并跨过典型阈值。故要求：绝对匹配数 ≥ 12、内点 ≥ 8、内点率 ≥ 15%。
+     * 三个门限都取保守值，宁可 fail-closed（判未命中）也不误点。
+     */
+    const val MIN_MATCHES = 12
+    const val MIN_INLIERS = 8
+    const val MIN_INLIER_RATIO = 0.15
+
+    /** 观测是否达到可信门槛（不判阈值，只判"这次测量本身是否可用"）。 */
+    fun gate(matches: Int, inliers: Int): Boolean {
+        if (matches < MIN_MATCHES || inliers < MIN_INLIERS) return false
+        return inliers.toDouble() / matches.toDouble() >= MIN_INLIER_RATIO
+    }
+
+    /**
      * 把结构匹配观测量折算为 0..100 百分制分数。
      * @param matches BFMatcher knn 比值测试后保留的候选匹配对数
      * @param inliers RANSAC 单应内点数（几何一致）

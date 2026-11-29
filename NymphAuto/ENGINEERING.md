@@ -1499,6 +1499,24 @@ collapsedBall → attachDrag → service.onDragAbsolute
 - **验收**：文档层（无等价绝对承诺、本 ADR 为真源、README 只引用）+ CI/产物层（主包 dex 中五个投影自有类与 `android/media/projection` 引用全为 0）同时成立，顺序文档先行、CI 在后。真机复测只盯三件：`FLAG_SECURE` 黑屏、实际节流间隔、无障碍被回收后的恢复路径（本环境无真机，标为待验证）。
 
 
+### ADR-077 v3.2.2 源码审计回执：7 处确证缺陷修复 + 3 处不采纳裁决
+
+- **地位**：本 ADR 记录对「v3.2.2 源码静态审计」逐条核验后的处置。**原则：属实 ≠ 该修，严重 ≠ 本版修**。每条先独立验证，再决定修 / 不修 / 记为边界；不因报告篇幅长就全盘接受，也不因"历史已闭环"就拒绝复查。
+- **修复清单（7 条，全部有静态/纯 JVM 回归）**：
+  1. **QuickJS 跨线程栈顶（P0）**：runtime 在 `RunnerService.startRun` 调用线程创建，`eval` 在 `scriptThread`（nymph-script）执行。vendored quickjs 的 `JS_NewRuntime2` 记录创建线程栈顶，`js_check_stack_overflow` 以 `stack_top - stack_size` 为下界；Android 工作线程栈与主线程栈不在同一地址区间 → 误报 stack overflow 或保护失效。**修**：`eval` 与 `reset` 入口 `JS_UpdateStackTop(rt)`。门禁：`V323QuickJsGateTest.eval入口按当前线程重算栈顶`。
+  2. **停止请求丢失（P0）**：`eval` 入口 `__atomic_store_n(&interrupt, 0)` 与停止按钮的 `interrupt=1` 存在窗口：停止恰好落在 eval 开头会被清零，`while(true)` 永不停。**修**：C 侧新增 `clearInterrupt`，`eval` 不再自行清零；Kotlin 侧 `stopLock` 内完成「已停止则拒绝执行 + 清零」，与 `requestStop` 互斥。门禁：`eval不得无条件清零中断标志` / `停止请求与清零在Kotlin侧同一互斥区`。
+  3. **Promise 微任务异常被吞（P1）**：`JS_ExecutePendingJob` 返回 `<0` 表示该 job 抛异常，旧实现只判 `>0` 直接退出 → 主表达式成功、异步失败无声丢失。**修**：三态处理 + `exc_to_text(pctx)` + 统一错误信封；新增 `MAX_PENDING_JOBS=10000` 预算，防无限微任务占死脚本线程。门禁：`Promise微任务异常必须上报且有预算`。
+  4. **结构匹配死代码 + 必崩（P1）**：`descT/descQ` 声明为 `Mat? = null` 且从未赋值，`detectAndCompute` 内部解引用 `descriptors.nativeObj` → 每次必 NPE，catch 又把 `available` 永久置 false；`BFMatcher.create(NORM_HAMMING, true)` 配 `knn(k=2)` 与 OpenCV 语义冲突（crossCheck 只配 k=1），Lowe 比值测试失效；`StructMatcher` 无任何生产调用点，`SceneCanvas.MatchEngine` 只被反序列化读取，旧门禁只 grep 自身文本所以恒过。**修**：预分配 description Mat、`crossCheck=false`、全量 release（含 ORB/BFMatcher/MatOfDMatch）、`StructScore.gate` 最小可信观测（matches≥12、inliers≥8、内点率≥15%）、单应合理性（行列式/尺度/透视项）、仅类加载错误才熔断；`MatchEngine` 迁入 `core.model`，`Condition`/`SceneRule`/`TemplateSpec` 增加字段并接入 `ScriptRunner` 与 `findTemplates`。**语义边界**：STRUCT 只回答"特征还在不在"，不产生落点，锚点恒 NCC（编译期即钉死，避免落盘数据与运行时漂移）。门禁：`descriptor输出Mat必须预分配且不得为可空null` / `比值测试必须关闭crossCheck` / `结构匹配释放全部原生资源` / `退化四点拟合被可信门控拒绝` / `结构引擎已接入运行时而非死代码`。
+  5. **调度完成时间溢出（P1）**：`finishMs = max((delay+duration).coerceAtLeast(0))` 在 Long 上溢时得到负数→0，一条本该被拒绝的超长命令反被判 0ms 通过。**修**：负延迟/非正时长/加法溢出统一返回哨兵 `Long.MAX_VALUE`，`validate` 必拒；`validate` 增加 `maxStrokes`/`maxGestureMs` 参数，`ScriptRunner` 传入 `GestureDescription.getMaxStrokeCount()/getMaxGestureDuration()` 运行时值，异常退回常量。门禁：`GroupDispatchOverflowTest` 5 例。
+  6. **节点树不回收（P0，长跑稳定性）**：`rootInActiveWindow()` 与每次 `getChild()` 返回调用方拥有的实例，旧 `NodeFinder` 全路径不 `recycle`；场景驱动每帧拉一棵树，大树界面长跑 native peer 累积。**修**：`withRoot` 持有根并在 finally 归还、`forEachChild` 唯一允许 `getChild` 且每轮 finally 归还、对外只返回 `NodeHit`；`click` 的 parent 链改为「先取 next 再回收当前层」。门禁：`NodeFinderRecycleGateTest`（getChild 全文件仅 1 处、withRoot/forEachChild 结构、公开 API 不带节点）。
+  7. **桥接数值与超时溢出（P2）**：JS 数字一律 `toDoubleOrNull` → `5` 变 `5.0`、`12345678` 变 `1.2345678E7`；`sleep` 的 `ms + STOP_POLL_MS` 与 `timeoutMs * 1_000_000L` 在极大输入下溢出，deadline 落到过去 → 立即"超时"。**修**：`JsonNumbers` 整数优先归一；等待改为「已用时间 vs 预算」，预算先夹到 24h；`QuickJsAndroidBinding` KDoc 线程模型更正为 nymph-script。门禁：`JsonNumbersTest` 4 例。
+- **不采纳（3 条，附理由）**：
+  1. **JNI 裸指针句柄表 / 引用计数**：审计方自己已把该条从"可复现 UAF"降级为"建议防御"——`NativeHandle` 读写锁保证 `eval` 期间 `dispose` 无法进入，正常调用路径不构成 UAF。把 `jlong` 改成注册表 id 需要重写全部 JNI 入口，风险与收益不匹配，本版不做；记为原生层加固候选。
+  2. **`ScriptRunner`(≈2500 行)/`FloatingEditorService`/`RunnerService` 拆分**：结构性重构，无真机验证条件下动大文件会把"可证缺陷修复"变成"不可证回归"。不在补丁版做。
+  3. **R8 `-dontobfuscate` 瘦身 / Gradle 依赖校验 / 从源码包移除 `local.properties`**：前两项属构建策略调整（会改变产物字节与可复现性基线），需单独评估；`local.properties` 经核查**确在旧源码包中**（`.properties` 在允许扩展名白名单里，且不在敏感名列表），本版已补入 `SENSITIVE_NAMES` 排除。
+- **验收**：core/app 纯 JVM 单测全绿 + `verify_release.py --mode full` PASS + `release_eligible=true`（同源/签名 v2+v3/零投影/版本 3.2.3-82）+ 源码包可从零构建。真机边界（ORB 识别率与耗时、2 点同时长按的 onCompleted、跨线程 JNI 在各 ROM 的表现、长跑 RSS 曲线）**未验证**，不得冒充实测。
+
+
 ## 二、路线图（ROADMAP）
 
 | 优先级 | 项目 | 状态 | 说明 |

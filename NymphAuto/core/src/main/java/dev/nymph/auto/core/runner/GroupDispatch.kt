@@ -20,6 +20,9 @@ object GroupDispatch {
     const val MAX_STROKES = 10
     const val MAX_GESTURE_MS = 60_000L
 
+    /** 非法命令（负延迟 / 非正时长 / 加法溢出）的完成时间哨兵，必被 [validate] 拒绝。 */
+    private const val INVALID_FINISH_MS = Long.MAX_VALUE
+
     /** stroke 形态：点击 / 长按 / 滑动（同组可各自不同类型）。 */
     enum class Kind { TAP, LONG_PRESS, SWIPE }
 
@@ -74,15 +77,44 @@ object GroupDispatch {
         return batches
     }
 
-    /** 完成时间 = max(delayMs + durationMs)。 */
-    fun finishMs(commands: List<PointerCommand>): Long =
-        commands.maxOfOrNull { (it.delayMs + it.durationMs).coerceAtLeast(0L) } ?: 0L
+    /**
+     * 完成时间 = max(delayMs + durationMs)。
+     *
+     * v3.2.3 修复两处溢出：
+     *  - `delayMs + durationMs` 在 Long 上溢会变成负数，旧实现的 `coerceAtLeast(0L)`
+     *    再把它洗成 0 —— 一条「本来超出系统手势上限」的命令反而被判定为 0ms，
+     *    validate 放过、dispatchBatch 提交非法 stroke。
+     *  - 负延迟 / 非正时长属非法命令，不再静默当 0，统一返回哨兵让 validate 拒绝。
+     */
+    fun finishMs(commands: List<PointerCommand>): Long {
+        var max = 0L
+        for (c in commands) {
+            if (c.delayMs < 0L || c.durationMs <= 0L) return INVALID_FINISH_MS
+            val sum = if (c.delayMs > Long.MAX_VALUE - c.durationMs) {
+                Long.MAX_VALUE
+            } else {
+                c.delayMs + c.durationMs
+            }
+            if (sum > max) max = sum
+        }
+        return max
+    }
 
-    /** 平台边界校验：超限不静默截断，由调用方据此降级。 */
-    fun validate(batch: Batch): Reject {
+    /**
+     * 平台边界校验：超限不静默截断，由调用方据此降级。
+     *
+     * [maxStrokes] / [maxGestureMs] 允许调用方传入运行时实测值
+     * （`GestureDescription.getMaxStrokeCount()` / `getMaxGestureDuration()`）；
+     * 缺省常量供纯 JVM 场景与单测使用，core 层不引用 Android API。
+     */
+    fun validate(
+        batch: Batch,
+        maxStrokes: Int = MAX_STROKES,
+        maxGestureMs: Long = MAX_GESTURE_MS,
+    ): Reject {
         if (!batch.simultaneous) return Reject.NONE
-        if (batch.commands.isEmpty() || batch.commands.size > MAX_STROKES) return Reject.TOO_MANY_STROKES
-        if (finishMs(batch.commands) > MAX_GESTURE_MS) return Reject.DURATION_OVERFLOW
+        if (batch.commands.isEmpty() || batch.commands.size > maxStrokes) return Reject.TOO_MANY_STROKES
+        if (finishMs(batch.commands) > maxGestureMs) return Reject.DURATION_OVERFLOW
         return Reject.NONE
     }
 }

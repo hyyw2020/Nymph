@@ -80,6 +80,13 @@ data class SceneRule(
     /** 锚点模板的像素宽高（templateSrcSize 的一部分，用于跨分辨率尺度换算）。 */
     val anchorTemplateW: Int = 0,
     val anchorTemplateH: Int = 0,
+    /**
+     * v3.2.3：锚点模板的匹配引擎。默认 [MatchEngine.NCC]，老脚本零回归。
+     *
+     * STRUCT 不提供落点（RANSAC 只回答"还在不在"），因此运行时对**锚点**强制 NCC；
+     * 本字段在画布编译时写给合取子特征（[Condition.matchEngine]）才真正生效。
+     */
+    val matchEngine: MatchEngine = MatchEngine.NCC,
     /** 拾取时屏幕像素尺寸（templateSrcSize），横竖屏 / 异形屏换算基准。 */
     val templateSrcW: Int = 0,
     val templateSrcH: Int = 0,

@@ -28,13 +28,16 @@ import java.util.concurrent.TimeUnit
  * 桥接——JS 代码只会在脚本协程内执行，不会阻塞主线程之外的其他流程。
  *
  * 线程模型（关键，勿改）：
- *  - JS eval 发生在脚本协程线程（RunnerService 用 Main.immediate 调度）；
+ *  - runtime 在 RunnerService.startRun 的调用线程（主线程）创建；
+ *  - JS eval 发生在脚本协程线程（`nymph-script` 单线程，见
+ *    RunnerService.scriptThread），因此 native 侧 eval 入口必须
+ *    `JS_UpdateStackTop` 重算栈保护线（v3.2.3，跨线程栈区间不同）；
  *  - 原生回调 [onCall] 因此也在该线程上同步进入；
  *  - suspend 类 API 经独立的 Dispatchers.Default 执行流跑（见
  *    [runBlockingSync]），当前线程用闭锁等待——截图回调由框架线程内联
  *    投递（AutoClickService 用 `Executor { it.run() }`），不依赖主线程，
  *    故不会自等死锁；
- *  - 代价：JS 里调用 zdjl.findImage 期间主线程短期阻塞（与自动精灵的
+ *  - 代价：JS 里调用 zdjl.findImage 期间脚本线程短期阻塞（与自动精灵的
  *    同步 findImage 语义一致，属脚本作者的选择）。
  */
 class QuickJsAndroidBinding(
@@ -60,10 +63,22 @@ class QuickJsAndroidBinding(
     @Volatile
     private var stopRequested = false
 
+    /**
+     * v3.2.3：停止请求与「eval 前置清零」的互斥区。
+     *
+     * 旧实现里 native eval 入口无条件 `interrupt = 0`。若停止按钮恰好落在
+     * 「eval 已进入、JS 还没开始跑」的瞬间，中断标志被清零 → while(true) 永不停。
+     * 现在清零只在「确认未停止」的同一把锁内发生；锁外的任何停止请求都会保留到
+     * JS 中断处理器第一次轮询，不再有被吞掉的窗口。
+     */
+    private val stopLock = Any()
+
     /** 停止入口：置位停止标志 + 指令级中断 JS。任意线程可调。 */
     fun requestStop() {
-        stopRequested = true
-        handle.useIfAlive { p -> QuickJsNative.interrupt(p) }
+        synchronized(stopLock) {
+            stopRequested = true
+            handle.useIfAlive { p -> QuickJsNative.interrupt(p) }
+        }
     }
 
     // ---- QuickJsBinding ----
@@ -85,8 +100,15 @@ class QuickJsAndroidBinding(
         // v2.9.46：整个 eval 在持有读锁期间执行——JS 运行期间 dispose 的写锁无法进入，
         // 从根本上杜绝「eval 进行中 runtime 被释放」的 UAF。用非空包装区分「已释放」(null)
         // 与「正常返回 undefined」(空字符串)。
-        val wrapped = handle.useIfAlive { p -> EvalOutput(QuickJsNative.eval(p, code)) }
-            ?: throw ExprEngine.ExprException("QuickJS 已释放")
+        // v3.2.3：进入 native 前在 stopLock 内做「已停止则拒绝 + 清零中断标志」，
+        // 与 requestStop 的置位互斥，停止请求不再被 eval 入口吞掉。
+        val wrapped = handle.useIfAlive { p ->
+            synchronized(stopLock) {
+                if (stopRequested) throw ExprEngine.ExprException("已收到停止请求，未执行 JS")
+                QuickJsNative.clearInterrupt(p)
+            }
+            EvalOutput(QuickJsNative.eval(p, code))
+        } ?: throw ExprEngine.ExprException("QuickJS 已释放")
         val out = wrapped.text
         if (out.isEmpty()) return null // undefined
         val el = runCatching { json.parseToJsonElement(out) }.getOrElse {
@@ -105,7 +127,8 @@ class QuickJsAndroidBinding(
             val obj = runCatching { json.parseToJsonElement(out) as? JsonObject }.getOrNull()
                 ?: return@useIfAlive
             for ((k, v) in obj) {
-                if (!vars.containsKey(k) || vars[k] != decode(v)) vars[k] = decode(v)
+                val decoded = decode(v)
+                if (!vars.containsKey(k) || vars[k] != decoded) vars[k] = decoded
             }
         }
     }
@@ -136,9 +159,19 @@ class QuickJsAndroidBinding(
             "log" -> { api.log(args.getOrNull(0)?.toString() ?: ""); null }
             "toast" -> runBlockingSync(TOAST_TIMEOUT_MS) { api.toast(args.getOrNull(0)?.toString() ?: "") }
             "sleep" -> {
-                val ms = (args.getOrNull(0) as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
-                if (ms <= 0L) null
-                else runBlockingSync(ms + STOP_POLL_MS) { api.sleep(ms) }
+                val raw = (args.getOrNull(0) as? Number)?.toLong() ?: 0L
+                if (raw <= 0L) {
+                    null
+                } else {
+                    // v3.2.3：上限收敛。旧实现 `ms + STOP_POLL_MS` 在 Long.MAX_VALUE 附近
+                    // 溢出成负数 → deadline 落在过去，脚本看到「立刻超时」而不是等待。
+                    // 24h 已远超任何真实脚本的单次等待，超出按上限执行并记日志。
+                    val ms = raw.coerceAtMost(MAX_WAIT_MS)
+                    if (ms != raw) {
+                        RunLog.w("QuickJs", "sleep($raw) 超过单次等待上限，按 ${MAX_WAIT_MS}ms 执行")
+                    }
+                    runBlockingSync(ms + STOP_POLL_MS) { api.sleep(ms) }
+                }
             }
             "findImage" -> runBlockingSync(VISION_TIMEOUT_MS) { api.findImage(args.getOrNull(0)?.toString() ?: "") }
             "findText" -> runBlockingSync(VISION_TIMEOUT_MS) { api.findText(args.getOrNull(0)?.toString() ?: "") }
@@ -176,12 +209,20 @@ class QuickJsAndroidBinding(
         else -> JsonPrimitive(v.toString())
     }
 
+    /**
+     * JS 值 → Kotlin 值。
+     *
+     * v3.2.3：数字先按整数解析。旧实现一律 `toDoubleOrNull()`，于是 JS 的 `5`
+     * 回到 Kotlin 变成 `5.0`，`getString()` 输出 "5.0"；`12345678` 还会被
+     * Double.toString 写成 "1.2345678E7"。整数仍落在 Long 内时保持 Long，
+     * 只有真正的小数/科学计数才走 Double。
+     */
     private fun decode(el: JsonElement): Any? = when (el) {
         is JsonNull -> null
         is JsonPrimitive -> when {
             el.isString -> el.content
             else -> el.content.toBooleanStrictOrNull()
-                ?: el.content.toDoubleOrNull()
+                ?: dev.nymph.auto.core.expr.JsonNumbers.parse(el.content)
                 ?: el.content
         }
         is JsonArray -> el.map { decode(it) }
@@ -208,10 +249,14 @@ class QuickJsAndroidBinding(
             result = runCatching { block() }
             latch.countDown()
         }
-        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        val deadlineBudgetMs = timeoutMs.coerceIn(0L, MAX_WAIT_MS)
+        // v3.2.3：不再用「绝对 deadline = nanoTime + timeout*1e6」——超大 timeout 的乘法
+        // 会溢出。改为「已用时间 vs 预算」比较，预算先夹到 24h，差值在 Long 纳秒内安全。
+        val budgetNanos = deadlineBudgetMs * 1_000_000L
+        val startedAt = System.nanoTime()
         var completed = false
         try {
-            while (!completed && !stopRequested && System.nanoTime() < deadline) {
+            while (!completed && !stopRequested && System.nanoTime() - startedAt < budgetNanos) {
                 completed = latch.await(STOP_POLL_MS, TimeUnit.MILLISECONDS)
             }
         } catch (e: InterruptedException) {
@@ -221,7 +266,7 @@ class QuickJsAndroidBinding(
             scope.cancel()
         }
         if (!completed) {
-            val why = if (stopRequested) "已收到停止请求" else "超时（${timeoutMs}ms）"
+            val why = if (stopRequested) "已收到停止请求" else "超时（${deadlineBudgetMs}ms）"
             RunLog.w("QuickJs", "原生上调中断：$why，按失败返回 null")
         }
         return result?.getOrNull() ?: run {
@@ -243,5 +288,8 @@ class QuickJsAndroidBinding(
         private const val VISION_TIMEOUT_MS = 30_000L
         /** toast 的上调上限（纯 UI 分发，正常毫秒级完成）。 */
         private const val TOAST_TIMEOUT_MS = 3_000L
+
+        /** v3.2.3：单次同步上调的等待上限（24h）。防 Long 溢出，同时不限制真实脚本语义。 */
+        private const val MAX_WAIT_MS = 24L * 60L * 60L * 1_000L
     }
 }

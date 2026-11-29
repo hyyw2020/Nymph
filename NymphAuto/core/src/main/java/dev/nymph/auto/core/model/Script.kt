@@ -374,6 +374,11 @@ data class Condition(
     val imageSimilarity: Int = 80,
     val region: Region = Region(),
     val filters: List<ImageFilter> = emptyList(),
+    /**
+     * v3.2.3：该图片条件的匹配引擎。默认 NCC（老脚本零回归）。
+     * STRUCT 只用于「存在性」判分，不产生落点——锚点/点击条件仍必须是 NCC。
+     */
+    val matchEngine: MatchEngine = MatchEngine.NCC,
     // 文字
     val text: String = "",
     val textRegex: Boolean = false,
