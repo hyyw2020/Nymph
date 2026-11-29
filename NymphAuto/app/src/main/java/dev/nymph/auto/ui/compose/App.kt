@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -56,6 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.nymph.auto.core.model.Script
 import dev.nymph.auto.core.store.ScriptGrant
 import dev.nymph.auto.service.FloatingEditorService
+import dev.nymph.auto.ui.sceneworkbench.SceneWorkbenchActivity
 import dev.nymph.auto.ui.compose.EditorScreen
 
 /**
@@ -237,6 +239,11 @@ fun NymphApp(vm: AppViewModel, onPickImport: () -> Unit) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        context.startActivity(Intent(context, SceneWorkbenchActivity::class.java))
+                    }) {
+                        Icon(Icons.Filled.Create, contentDescription = "场景工作台")
+                    }
                     IconButton(onClick = { vm.refresh() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "重新检测")
                     }
