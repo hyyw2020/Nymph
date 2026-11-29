@@ -299,9 +299,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun startRun(script: Script): RunAttempt {
+        // 重新入库：脚本可能来自导入后未落盘的路径，服务端按名加载。
+        // v3.2.1：save 失败必须 fail-closed 显式暴露。此前 runCatching 静默丢弃结果，
+        // 磁盘满 / 目录不可写时脚本实际未落盘，却照常 startByName，最终表现为
+        // 启动失败并丢失直接错误归因。失败时立即记日志并返回 Failed（调用方 toast）。
+        val saved = runCatching { store.save(script) }
+        if (saved.isFailure) {
+            val e = saved.exceptionOrNull()
+            RunLog.e("Main", "脚本落盘失败：${e?.javaClass?.simpleName}: ${e?.message}")
+            return RunAttempt.Failed("脚本保存失败：${e?.message ?: e?.javaClass?.simpleName}")
+        }
         return try {
-            // 重新入库：脚本可能来自导入后未落盘的路径，服务端按名加载
-            runCatching { store.save(script) }
             RunnerService.startByName(ctx, script.name)
             RunLog.i("Main", "启动运行服务：「${script.name}」")
             RunAttempt.Started(script.name)
