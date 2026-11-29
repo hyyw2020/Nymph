@@ -1544,6 +1544,21 @@ collapsedBall → attachDrag → service.onDragAbsolute
 - **验收**：core 1023 项 / app 全量单测 0 失败 + `verify_release.py --mode full` PASS + `release_eligible=true`（版本 3.2.4-83）+ 源码包从零构建。真机边界（键盘焦点时序、Shizuku getevent 输出格式、多指长按回调、ORB 识别率、长跑 RSS）**未验证**。
 
 
+### ADR-079 v3.2.4 源码审计回执：4 项确证缺陷修复 + 2 项缓办裁决
+
+- **地位**：本 ADR 记录对一份「v3.2.4 app 层源码审计报告（BUG-01～06）」的逐条核验与处置。报告基于**只有 app 模块的不完整 ZIP**，本仓库是完整 monorepo，故结论**不预设成立**：先对真实源码逐条复核（属实 ≠ 该修、行号可能漂移），再决定修 / 缓办 / 记为边界。
+- **采纳并修复（4 项，均有静态门禁）**：
+  1. **多击时长 Long 溢出绕过校验（原 BUG-02，P1）**：`planMultiTap` 的 `gapMs` 直接取自脚本模型、未经约束。旧实现 `hold + gapMs` 与 `times * (hold + gapMs)` 在极大 `gapMs`（如 `Long.MAX_VALUE`）下溢出变负，使 `> MAX_GESTURE_MS` 校验被绕过、`stroke.startTime` 溢出成负值，构造 `GestureDescription` 抛异常打断整条脚本。**修**：新增 `safeAdd` 溢出安全加法；`gapMs < 0` 拒绝、`step = safeAdd(hold, gapMs)`、`step > MAX_GESTURE_MS` 拒绝、`times * step` 在两操作数已被上界约束后不再可能溢出；循环按 `step` 推进。任一不通过整体返回 null（fail-closed），由 `ScriptRunner` 降级为逐次派发（该 null 分支本就存在）。门禁：`多击必须拒绝负gap且用安全步长计算`。
+  2. **多指手势缺输入边界校验（原 BUG-04，P2）**：`planMultiFinger` 在循环里边构建 stroke 边校验，且未拒绝负 `startDelayMs`、未防 `delayStart + duration` 溢出、未判总完成时长是否超系统上限——一条非法手指会让已加入的非法 stroke（负 startTime）直接进入 `GestureDescription`，构造时抛异常。**修**：先对整批做完全部校验（`pts.size >= 2`、`delayStart >= 0`、`safeAdd(delayStart, duration)`、`end <= MAX_GESTURE_MS`）再进入构建循环；任一不通过整体拒绝。门禁：`多指必须先整批校验再构建且拒绝负延迟`。
+  3. **协程取消漏登记在途手势窗口（原 BUG-01，P1）**：`dispatch()` 已成功 `dispatchGesture` 后，若外层协程被取消（用户停止 / 新一轮接管），`done.await()` 抛 `CancellationException`，而系统手势可能仍在执行、回调不再回来。旧实现只在「等待超时」分支登记 `inflightUntilMs`，取消路径漏登记——快速停止再启动时，新一轮第一条手势可能立刻派发、取消仍在执行中的旧手势，表现为动作丢失 / 顺序异常。**修**：取消分支按本次手势预期时长（`timeoutMs - TIMEOUT_MARGIN_MS`）登记 `inflightUntilMs` 后再向上传播取消，让下一次派发前让路；正常完成 / 系统取消 / 超时三条路径行为不变（无性能回退）。门禁：`dispatch协程取消必须登记在途窗口`。
+  4. **OCR 模型资产复制输出流未关闭（原 BUG-06，P2·资源）**：`OnnxOcrEngine.resolve` 用 `input.copyTo(out.outputStream())`，输入流有 `use` 而输出流裸用——反复初始化 OCR 会累积文件描述符，且模型文件可能尚未写完就进入 `createSession`。**修**：输出流改 `out.outputStream().use { ... }` 并 `flush()`，保证落盘完整、句柄及时释放。门禁：`OCR资产复制必须关闭输出流并flush`。
+- **缓办（2 项，附理由）**：
+  1. **RunnerService 主线程同步初始化 OCR（原 BUG-03，P1）**：属实——`toggle()` 的 IDLE 启动路径在主线程同步调 `OcrEngineFactory.create()`（`OnnxOcrEngine` 构造 `init` 同步读模型字节 + 建 ONNX Session），与 v3.2.3 已迁到 `Dispatchers.IO` 的 `RecordingService`（ADR-078 第 1 项）不同步；用户自备大模型时确有悬浮球卡顿 / ANR 风险。**本轮不改**：修它需把 `toggle()` IDLE 分支的 OCR/AI 创建改为异步预检（`suspend prepareRuntime()` + `RunToken` 守卫 + 失败降级），是对 300 行关键启动路径的结构性重构；本次会话无 Java/Gradle 环境、无法编译与回归，盲改的「引入新状态机竞态 / 资源泄漏」风险高于其 ANR 收益。记为**构建环境就位后的下一小版本 P0**，处置口径同 ADR-078 第 3 项「结构性重构不进补丁版」。
+  2. **统一自动化资源仲裁器（原 BUG-05，P2）**：报告建议引入 `AutomationArbiter`（`AutomationOwner` 状态机）取代现有双向 `isRunning()` / `liveActive` 检查。核验：当前录制 ↔ 运行互斥已双向落地（ADR-078 第 10 项），且 `onStartCommand` / `toggle` 均在主线程串行，check-then-act 窗口在实践中安全；仲裁器属前瞻性架构加固，无当前可复现缺陷。**不修**，记为多自动化模块扩容时的设计候选。
+- **证伪 / 不适用**：报告基于不完整 ZIP 对 `VisionPipeline` 帧所有权、场景状态机、脚本落盘等提出的风险，在完整 monorepo 下无法对齐其假设，本轮不据其臆改核心识别链（口径同 ADR-078「证伪」节：无复现路径不立项）。
+- **验证边界（明确声明）**：本次会话运行环境**无 Java / Gradle**，上述修复**未经编译与单测回归**。新增 `V325GestureOverflowGateTest`（app，静态源码门禁，去注释后锁死溢出安全结构与旧写法移除）为纯 JVM 可跑，但其只证明「结构存在、旧写法已移除」，等价于溢出 / 负值路径的确定性拒绝；`GestureEngine` / `OnnxOcrEngine` 依赖 Android 框架类与 ONNX，纯 JVM 无法实例化。真机 `dispatchGesture` 实际执行、ONNX 落盘、停止响应时序**均未验证**。版本已升至 3.2.5-84；发版前须在具备构建环境处跑全量单测 + `verify_release.py`。
+
+
 ## 二、路线图（ROADMAP）
 
 | 优先级 | 项目 | 状态 | 说明 |

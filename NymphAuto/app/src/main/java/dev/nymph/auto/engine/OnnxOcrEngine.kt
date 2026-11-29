@@ -116,7 +116,13 @@ class OnnxOcrEngine(private val context: Context) : OcrEngine {
         return runCatching {
             context.assets.open("ocr/$name").use { input ->
                 val out = File(context.cacheDir, "ocr_$name")
-                input.copyTo(out.outputStream())
+                // v3.2.5：输出流此前未关闭，反复初始化 OCR 会累积文件描述符，
+                // 且模型文件可能尚未写完就进入 createSession。用 use + flush 保证
+                // 落盘完整、句柄及时释放。
+                out.outputStream().use { output ->
+                    input.copyTo(output)
+                    output.flush()
+                }
                 out
             }
         }.getOrNull()

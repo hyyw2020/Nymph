@@ -178,7 +178,18 @@ class GestureEngine {
             val ok = runCatching {
                 withTimeoutOrNull(planned.timeoutMs) { done.await() }
             }.getOrElse { e ->
-                if (e is kotlin.coroutines.cancellation.CancellationException) throw e
+                if (e is kotlin.coroutines.cancellation.CancellationException) {
+                    // v3.2.5：协程被取消（用户停止 / 新一轮接管）。手势已成功提交、
+                    // 系统可能仍在执行，而回调不会再回来（deferred 随协程取消失效）。
+                    // 旧实现只在「等待超时」分支登记在途窗口，取消路径漏登记——
+                    // 快速停止再启动时，新一轮第一条手势可能立刻派发、取消仍在执行中的
+                    // 旧手势，表现为动作丢失/顺序异常。这里按本次手势预期时长（timeout
+                    // 去掉固定余量）登记窗口，让下一次派发前让路，再向上传播取消。
+                    val gestureMs = (planned.timeoutMs - TIMEOUT_MARGIN_MS).coerceIn(0L, MAX_GESTURE_MS)
+                    inflightUntilMs = android.os.SystemClock.elapsedRealtime() + gestureMs
+                    RunLog.w("Gesture", "等待手势回调期间被取消：系统可能仍在执行，下一次派发前让路")
+                    throw e
+                }
                 RunLog.w("Gesture", "等待手势回调异常：${e.javaClass.simpleName}: ${e.message}")
                 null
             }
@@ -216,18 +227,32 @@ class GestureEngine {
         return PlannedGesture(builder.build(), hold + TIMEOUT_MARGIN_MS)
     }
 
-    /** 多击合并提交；超出系统限制（笔数/总时长）返回 null，由调用方逐次派发。 */
+    /**
+     * 多击合并提交；超出系统限制（笔数/总时长）返回 null，由调用方逐次派发。
+     *
+     * v3.2.5：gapMs 直接取自脚本模型、未经约束，可能为负或极大。旧实现
+     * `hold + gapMs` 与 `times * (hold + gapMs)` 在极大 gapMs 下会 Long 溢出变负，
+     * 使 `> MAX_GESTURE_MS` 校验被绕过、stroke.startTime 溢出成负值，
+     * 构造 GestureDescription 时抛异常打断整条脚本。改为溢出安全计算：
+     * 负 gap、任意一步溢出、单步或总时长超系统上限，一律整体拒绝（fail-closed），
+     * 由调用方降级为逐次派发。
+     */
     fun planMultiTap(x: Int, y: Int, holdMs: Long, gapMs: Long, times: Int): PlannedGesture? {
         if (times <= 0) return null
         val hold = holdMs.coerceIn(MIN_TAP_MS, MAX_GESTURE_MS)
         if (times > MAX_STROKES) return null
-        if (times * (hold + gapMs) > MAX_GESTURE_MS) return null
+        if (gapMs < 0L) return null
+        // 单步 = hold + gap；极大 gapMs 在此被拦下，不再溢出成负。
+        val step = safeAdd(hold, gapMs) ?: return null
+        if (step > MAX_GESTURE_MS) return null
+        // times <= MAX_STROKES(10)、step <= MAX_GESTURE_MS，times * step 不再可能溢出。
+        if (times * step > MAX_GESTURE_MS) return null
         val (sx, sy) = safePoint(x, y)
         val builder = GestureDescription.Builder()
         var t = 0L
         repeat(times) {
             builder.addStroke(strokeAt(sx, sy, t, hold))
-            t += hold + gapMs
+            t += step
         }
         return PlannedGesture(builder.build(), t + TIMEOUT_MARGIN_MS)
     }
@@ -344,23 +369,35 @@ class GestureEngine {
         return dispatch(PlannedGesture(builder.build(), finish + TIMEOUT_MARGIN_MS))
     }
 
-    /** 多指手势：≤10 指，每指一条轨迹，startDelayMs 控制先后。 */
+    /**
+     * 多指手势：≤10 指，每指一条轨迹，startDelayMs 控制先后。
+     *
+     * v3.2.5：先对整批做完全部校验、再构建任何 stroke。旧实现在循环里边构建边校验，
+     * 且未拒绝负 startDelayMs、未防 `delayStart + duration` 溢出、未判总完成时长是否
+     * 超系统上限——一条非法手指会让已加入的非法 stroke（如负 startTime）直接进入
+     * GestureDescription，构造时抛异常打断脚本。现在任一项不通过即整体拒绝（fail-closed）。
+     */
     fun planMultiFinger(
         fingers: List<Pair<Long, List<Pair<Int, Int>>>>,
         durationMs: Long,
     ): PlannedGesture? {
         if (fingers.isEmpty() || fingers.size > MAX_STROKES) return null
         val duration = durationMs.coerceIn(MIN_SWIPE_MS, MAX_GESTURE_MS)
-        val builder = GestureDescription.Builder()
         var totalEnd = 0L
         for ((delayStart, pts) in fingers) {
             if (pts.size < 2) return null
+            if (delayStart < 0L) return null
+            val end = safeAdd(delayStart, duration) ?: return null
+            if (end > MAX_GESTURE_MS) return null
+            if (end > totalEnd) totalEnd = end
+        }
+        val builder = GestureDescription.Builder()
+        for ((delayStart, pts) in fingers) {
             val path = Path().apply {
                 moveTo(px(pts[0].first.toFloat()), py(pts[0].second.toFloat()))
                 for (i in 1 until pts.size) lineTo(px(pts[i].first.toFloat()), py(pts[i].second.toFloat()))
             }
             builder.addStroke(GestureDescription.StrokeDescription(path, delayStart, duration))
-            totalEnd = maxOf(totalEnd, delayStart + duration)
         }
         return PlannedGesture(builder.build(), totalEnd + TIMEOUT_MARGIN_MS)
     }
@@ -412,5 +449,12 @@ class GestureEngine {
 
         /** 拟人微轨迹的最大单轴抖动像素（受控，避免点偏目标）。 */
         private const val HUMAN_JITTER_PX = 2f
+
+        /**
+         * 溢出安全加法：任一操作数为负或相加会超出 Long 上限时返回 null，
+         * 供手势时长计算在拒绝非法值（而非溢出绕过校验）时使用。
+         */
+        private fun safeAdd(a: Long, b: Long): Long? =
+            if (a < 0L || b < 0L || a > Long.MAX_VALUE - b) null else a + b
     }
 }
