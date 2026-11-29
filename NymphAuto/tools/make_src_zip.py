@@ -37,8 +37,12 @@ def keep(full: str, name: str) -> bool:
         return False
     # 允许源码 / 文档 / 配置类；.py 为门禁脚本（verify_release/check_wording/check_elf_alignment），
     # 阶段2 起必须随源码包同步，否则包内门禁仍是旧版（P0-4）。
-    return ext in {'.kt', '.kts', '.java', '.md', '.txt', '.json', '.xml',
-                   '.gradle', '.pro', '.cfg', '.yaml', '.yml', '.toml',
+    # v3.2.1 打包修复：native 源(.c/.cpp/.h/.hpp)、golden 测试基准(.zjs)、Gradle 配置(.properties)
+    # 同属源码包必需项。缺 native 源 → CMake add_library 失败；缺 .zjs → GoldenScriptImportTest 必挂；
+    # 缺 gradle.properties → AndroidX/JVM 配置丢失。三者任一缺失都让「从源码构建/测试」不可用。
+    return ext in {'.kt', '.kts', '.java', '.c', '.cpp', '.h', '.hpp',
+                   '.md', '.txt', '.json', '.xml', '.zjs',
+                   '.gradle', '.properties', '.pro', '.cfg', '.yaml', '.yml', '.toml',
                    '.png', '.jpg', '.svg', '.webp', '.html', '.css', '.js', '.py', '.sh'}
 
 files = []
