@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import dev.nymph.auto.core.vision.EdgeSafety
 import dev.nymph.auto.core.log.RunLog
+import dev.nymph.auto.core.runner.GroupDispatch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -243,6 +244,45 @@ class GestureEngine {
         builder.addStroke(GestureDescription.StrokeDescription(f1, 0L, duration))
         builder.addStroke(GestureDescription.StrokeDescription(f2, 0L, duration))
         return PlannedGesture(builder.build(), duration + TIMEOUT_MARGIN_MS)
+    }
+
+    /**
+     * v3.2.2 同组点位「真同时」派发：多条 stroke 进同一个 GestureDescription，一次 dispatch。
+     *
+     * 与去锁并发的本质区别：@param commands 每条 stroke 的 startTime=delayMs、duration=durationMs，
+     * 全 0 = 严格同时；一次 dispatch 后 await 最长 stroke 完成。mutex 仍保留——临界区内
+     * 从「N 次 dispatch」变为「1 次 dispatch」，串行锁不再是同时性的瓶颈。
+     *
+     * @return true=系统确认整批完成；false=被取消/超时/超限（fail-closed，调用方据实降级）
+     */
+    suspend fun dispatchBatch(commands: List<GroupDispatch.PointerCommand>): Boolean {
+        if (commands.isEmpty() || commands.size > MAX_STROKES) {
+            RunLog.w("Gesture", "同组派发被拒：stroke 数 ${commands.size} 超出 0..$MAX_STROKES")
+            return false
+        }
+        val finish = GroupDispatch.finishMs(commands)
+        if (finish > MAX_GESTURE_MS) {
+            RunLog.w("Gesture", "同组派发被拒：完成时长 ${finish}ms 超出 $MAX_GESTURE_MS")
+            return false
+        }
+        val builder = GestureDescription.Builder()
+        for (c in commands) {
+            val x = px(c.xPx.toFloat()); val y = py(c.yPx.toFloat())
+            val path = Path().apply {
+                moveTo(x, y)
+                when (c.kind) {
+                    GroupDispatch.Kind.SWIPE -> lineTo(px(c.x2Px.toFloat()), py(c.y2Px.toFloat()))
+                    // 点击/长按形态：同点 DOWN-UP 需要非零长度路径，用 1px 亚像素移动。
+                    else -> lineTo(x + 0.5f, y + 0.5f)
+                }
+            }
+            builder.addStroke(
+                GestureDescription.StrokeDescription(path, c.delayMs.coerceAtLeast(0L), c.durationMs.coerceIn(MIN_TAP_MS, MAX_GESTURE_MS))
+            )
+        }
+        RunLog.i("Gesture", "同组派发：${commands.size} stroke，startTime=" +
+            commands.joinToString { "${it.delayMs}ms" } + "，完成时长 ${finish}ms")
+        return dispatch(PlannedGesture(builder.build(), finish + TIMEOUT_MARGIN_MS))
     }
 
     /** 多指手势：≤10 指，每指一条轨迹，startDelayMs 控制先后。 */

@@ -148,6 +148,18 @@ data class SceneCanvas(
         val holdMs: Long = 100,
         val durationMs: Long = 300,
         /**
+         * v3.2.2 每点点击范围（原画像素半径）。0 = 精确点（老脚本逐字一致）；
+         * >0 = 落点在 ±半径内随机偏移采样（复用 Action.jitterPx 通道，兼作拟人化抖动）。
+         * 仅影响落点几何，不改手势类型枚举。
+         */
+        val touchRadiusPx: Int = 0,
+        /**
+         * v3.2.2 多点执行关系。-1 = 顺序执行（默认，老脚本一致）；
+         * -2 = 与前序所有点位同时（同一合取命中帧组播）；
+         * >=0 = 在指定下标点位触发后延迟 waitMs 执行。
+         */
+        val startAfter: Int = -1,
+        /**
          * true = 显式用绝对 PCT 兜底（不写 clickOffset，走 resolveSceneClick 的 Absolute 分支）；
          * false（默认）= 写 Relative clickOffset，以锚匹配中心 + 偏移落点。绝不静默退化。
          */
@@ -177,7 +189,20 @@ data class SceneCanvas(
         val similarity: Int = SceneBoard.DEFAULT_SIMILARITY,
         /** 该框原画质模板在 Script.assets 中的 key，形如 `feat:<16hex>`。 */
         val templateKey: String = "",
+        /**
+         * v3.2.2 匹配引擎选择。NCC（默认）= 传统灰度模板匹配，老脚本逐字一致；
+         * STRUCT = 关键点结构匹配（ORB+RANSAC，opt-in）。引擎只影响判分来源，
+         * 阈值仍走同一 0–100 百分制与 applyThresholds 通道。
+         */
+        val matchEngine: MatchEngine = MatchEngine.NCC,
     )
+
+    /** 特征框匹配引擎（v3.2.2）。默认 NCC 保证零回归；STRUCT 需用户显式单选。 */
+    @Serializable
+    enum class MatchEngine {
+        NCC,    // 灰度模板匹配（默认，与历史一致）
+        STRUCT, // ORB 关键点 + BFMatcher + RANSAC 单应（opt-in）
+    }
 
     /** 该画布是否已有可用底图。 */
     fun hasBackground(): Boolean = backgroundKey.isNotBlank()
@@ -310,6 +335,8 @@ data class SceneCanvas(
                     waitMs = p.waitMs.coerceAtLeast(0),
                     holdMs = p.holdMs,
                     durationMs = p.durationMs,
+                    // v3.2.2 每点点击范围：半径像素经 jitterPx 通道在运行期作 ±半径随机偏移采样。
+                    jitterPx = p.touchRadiusPx.coerceAtLeast(0),
                     times = if (p.gesture == PointGesture.MULTI_TAP) 2 else 1,
                     imageData = anchorB64,
                     imageSimilarity = anchor.similarity,
@@ -346,6 +373,16 @@ data class SceneCanvas(
          * 而不碰用户手工添加的动作。稳定常量，不新增 Action 字段。
          */
         const val CANVAS_ACTION_TAG = "画布·"
+
+        /**
+         * v3.2.2 点位序号的 Unicode 圆圈数字渲染（用户可见 ①②③④）。
+         * 1–20 用 U+2460 起的带圈数字；21 及以上退化为括号数字 "(21)"，
+         * 避免 Unicode 带圈字符在 20 以上不可读。入参为 1 起的可见序号。
+         */
+        fun circledOrdinal(ordinal: Int): String = when (ordinal) {
+            in 1..20 -> ('①'.code + ordinal - 1).toChar().toString()
+            else -> "($ordinal)"
+        }
 
         /** 画布底图 asset key 前缀（与特征模板、其它资源区分）。 */
         const val BG_PREFIX = "canvas:"

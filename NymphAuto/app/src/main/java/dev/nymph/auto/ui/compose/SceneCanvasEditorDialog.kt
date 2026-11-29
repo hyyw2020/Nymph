@@ -61,6 +61,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.asImageBitmap
 import dev.nymph.auto.core.design.SceneBoard
+import dev.nymph.auto.core.vision.ImageFinder
+import dev.nymph.auto.engine.ImageOps
+import dev.nymph.auto.engine.toCoreImage
 import dev.nymph.auto.core.design.SceneCanvas
 import dev.nymph.auto.core.design.SceneCanvas.CanvasPoint
 import dev.nymph.auto.core.log.RunLog
@@ -69,8 +72,12 @@ import dev.nymph.auto.core.model.GlobalVerifyMethod
 import dev.nymph.auto.core.model.Region
 import dev.nymph.auto.core.model.Script
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.LaunchedEffect
+import kotlin.coroutines.cancellation.CancellationException
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
@@ -129,6 +136,10 @@ fun SceneCanvasEditorDialog(
     // N5 整图门：从脚本级字段读入，本页可改，保存时写回 Script（不进 canvas、不进运行链之外）
     var workMethod by remember { mutableStateOf(globalMethod) }
     var workSimilarity by remember { mutableStateOf(globalVerifySimilarity) }
+    // v3.2.2 实时校验：编辑态周期抓帧算各特征 NCC 分，阈值滑杆旁实时显示"当前/阈值"。
+    var liveCheckEnabled by remember { mutableStateOf(false) }
+    var liveScores by remember { mutableStateOf<Map<String, Int>>(emptyMap()) } // featureId -> 当前百分制分
+    var liveAdvice by remember { mutableStateOf("") }
     // v3.2.0 可嵌套组合：关闭=老扁平门控（logicTree=null）；开启=两层分组。
     // 分组状态独立于 canvas 保存，切换时由 rebuildLogicTree() 编成 LogicGroup 写回 canvas。
     var nestedEnabled by remember { mutableStateOf(initial?.logicTree != null) }
@@ -207,6 +218,75 @@ fun SceneCanvasEditorDialog(
                 withContext(Dispatchers.Main) { message = "抓帧异常：${t.message ?: "未知错误"}" }
             } finally {
                 withContext(Dispatchers.Main) { grabbing = false }
+            }
+        }
+    }
+
+    // v3.2.2 实时校验闭包：rememberUpdatedState 保证周期协程读到最新 canvas/assets。
+    val liveCanvas by rememberUpdatedState(canvas)
+    val liveAssets by rememberUpdatedState(assets)
+
+    // v3.2.2 实时校验模式：编辑态周期抓帧 → 各特征 ROI 内 NCC → 阈值滑杆旁实时徽标。
+    // 复用 AutoClickService.screenshotBitmap() 单飞通道（与运行期同一原语，不另开轮询）。
+    // 协程随开关/页面生命周期 cancel（LaunchedEffect 键变化时自动取消），用 isActive 检查点可停。
+    LaunchedEffect(liveCheckEnabled) {
+        while (liveCheckEnabled && isActive) {
+            delay(2000L)
+            if (!isActive || !liveCheckEnabled) break
+            val svc = dev.nymph.auto.engine.AutoClickService.live()
+            if (svc == null) {
+                withContext(Dispatchers.Main) { liveAdvice = "无障碍服务未连接，实时校验暂停。" }
+                continue
+            }
+            val bmp = try {
+                svc.screenshotBitmap()
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                RunLog.w("SceneCanvas", "实时校验抓帧失败：${t.javaClass.simpleName}: ${t.message}")
+                null
+            }
+            if (bmp == null || bmp.isRecycled) {
+                // FLAG_SECURE 页不可截图：明确提示并暂停本轮，不崩溃。
+                withContext(Dispatchers.Main) {
+                    liveAdvice = "无法取帧（${svc.lastScreenshotError}），当前界面可能禁止截图，已暂停校验。"
+                }
+                continue
+            }
+            try {
+                val screen = bmp.toCoreImage()
+                val feats = liveCanvas.features.mapNotNull { f ->
+                    val b64 = liveAssets[f.templateKey]?.takeIf { it.isNotBlank() }
+                    val tpl = b64?.let { ImageOps.decodeBase64(it) }
+                    if (tpl == null) null else Triple(f.id, f, tpl)
+                }
+                val scores = mutableMapOf<String, Int>()
+                for ((id, f, tpl) in feats) {
+                    val s = ImageFinder.bestScore(
+                        screen, tpl,
+                        f.region.leftPct, f.region.topPct, f.region.rightPct, f.region.bottomPct,
+                        0.0, 1.0, // 模板与当前帧同分辨率基准（底图即原画）
+                    )
+                    scores[id] = (s * 100.0).toInt().coerceIn(0, 100)
+                }
+                // 每个特征的干扰分 = 其它特征中的最高分；喂 thresholdBand 得可解释建议。
+                var advice = ""
+                for ((id, f, _) in feats) {
+                    val target = (scores[id] ?: 0) / 100.0
+                    val runner = feats.filter { it.first != id }
+                        .mapNotNull { scores[it.first] }
+                        .maxOrNull()?.let { it / 100.0 } ?: -1.0
+                    val band = SceneBoard.thresholdBand(target, runner)
+                    if (band.separable) advice += "特征${f.label.ifBlank { id.takeLast(4) }}：${band.advice} "
+                }
+                withContext(Dispatchers.Main) {
+                    liveScores = scores
+                    liveAdvice = if (advice.isBlank()) "校验完成：当前仅 1 个特征，暂无干扰分对比。" else advice.trim()
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                RunLog.w("SceneCanvas", "实时校验匹配失败：${t.javaClass.simpleName}: ${t.message}")
             }
         }
     }
@@ -443,6 +523,18 @@ fun SceneCanvasEditorDialog(
                 // ── 框特征态（tab==1）：1~m 个特征 + 组合 ALL / N-of-M。第 0 个兼作锁点锚。
                 if (tab == 1) {
                     Text("触发门控 · 框特征（1 个或多个）", fontWeight = FontWeight.Bold)
+                    // v3.2.2 实时校验开关：开启后每 2s 走单飞截图算各特征 NCC 分，阈值旁实时显示。
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = liveCheckEnabled, onCheckedChange = {
+                            liveCheckEnabled = it
+                            if (!it) { liveScores = emptyMap(); liveAdvice = "" }
+                        })
+                        Text("实时校验（拖阈值当场见生效）", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (liveCheckEnabled && liveAdvice.isNotBlank()) {
+                        Text(liveAdvice, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary)
+                    }
                     if (canvas.features.isEmpty()) {
                         Text("尚未框特征。点上方「+ 加特征框」，在底图上拖出稳定元素。", style = MaterialTheme.typography.bodyMedium)
                     }
@@ -454,7 +546,13 @@ fun SceneCanvasEditorDialog(
                                 Text(if (f.templateKey.isNotBlank()) "模板已裁" else "未裁模板", style = MaterialTheme.typography.labelSmall)
                                 TextButton(onClick = { removeFeature(i) }) { Text("删") }
                             }
-                            Text("相似度 ${f.similarity}%（${SceneBoard.combineLabel(canvas.combine)}）", style = MaterialTheme.typography.labelSmall)
+                            val cur = if (liveCheckEnabled) liveScores[f.id] else null
+                            Text(
+                                "相似度 ${f.similarity}%（${SceneBoard.combineLabel(canvas.combine)}）" +
+                                    if (cur != null) " · 当前 ${cur}% / 阈值 ${f.similarity}% ${if (cur >= f.similarity) "✓生效中" else "✗未达"}" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (cur != null && cur >= f.similarity) Color(0xFF2E7D32) else Color.Unspecified,
+                            )
                             Slider(
                                 value = f.similarity.toFloat(),
                                 valueRange = SceneBoard.MIN_SIMILARITY.toFloat()..SceneBoard.MAX_SIMILARITY.toFloat(),
@@ -558,7 +656,10 @@ fun SceneCanvasEditorDialog(
                             FilterChip(
                                 selected = selectedPoint == i,
                                 onClick = { selectedPoint = i },
-                                label = { Text(p.label.ifBlank { "坐标${p.displayOrdinal(i)}" }) },
+                                // v3.2.2：无自定义标签时用圆圈数字 ①②③④ 渲染点位序号。
+                                label = { Text(p.label.ifBlank {
+                                    dev.nymph.auto.core.design.SceneCanvas.circledOrdinal(p.displayOrdinal(i))
+                                }) },
                             )
                             Text(
                                 "(${fmt(p.x)}, ${fmt(p.y)})%",
@@ -591,6 +692,24 @@ fun SceneCanvasEditorDialog(
                             valueRange = 0f..2000f,
                             onValueChange = { ms -> updatePoint(i) { it.copy(waitMs = ms.toLong()) } },
                         )
+                        // v3.2.2 每点点击范围（原画像素半径）：0=精确点，>0=半径内随机偏移。
+                        Text("点击范围 ${p.touchRadiusPx}px${if (p.touchRadiusPx == 0) "（精确点）" else "（半径内随机）"}",
+                            style = MaterialTheme.typography.labelSmall)
+                        Slider(
+                            value = p.touchRadiusPx.coerceAtMost(40).toFloat(),
+                            valueRange = 0f..40f,
+                            onValueChange = { r -> updatePoint(i) { it.copy(touchRadiusPx = r.toInt()) } },
+                        )
+                        // v3.2.2 同时执行：勾选的点位并入同组，合取命中后一次多指派发（真同时）。
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(
+                                checked = p.startAfter == -2,
+                                onCheckedChange = { on ->
+                                    updatePoint(i) { it.copy(startAfter = if (on) -2 else -1) }
+                                },
+                            )
+                            Text("与同组点位同时执行", style = MaterialTheme.typography.labelSmall)
+                        }
                         if (p.gesture == SceneCanvas.PointGesture.SWIPE) {
                             Text("滑动终点 (${fmt(p.x2)}, ${fmt(p.y2)})% · 在画布上拖动另设", style = MaterialTheme.typography.labelSmall)
                         }
@@ -870,7 +989,10 @@ private fun gestureLabel(g: SceneCanvas.PointGesture): String = when (g) {
     SceneCanvas.PointGesture.SWIPE -> "滑动"
 }
 
-/** 画布上一个可拖拽的百分比矩形。 */
+/** 缩放手柄命中的角（v3.2.2）。NONE = 整体平移。 */
+private enum class RectCorner { NONE, TL, TR, BL, BR }
+
+/** 画布上一个可拖拽、可四角缩放的百分比矩形。 */
 @Composable
 private fun DraggableRect(
     region: Region,
@@ -895,6 +1017,9 @@ private fun DraggableRect(
     val h = ((region.bottomPct - region.topPct) / 100.0 * boxH).toInt().coerceAtLeast(8)
     val wDp = with(density) { w.toDp() }
     val hDp = with(density) { h.toDp() }
+    // v3.2.2 四角命中半径 24dp（转 px 比较）；最小尺寸 8px（与下方 coerceAtLeast 一致）。
+    val cornerHitPx = with(density) { 24.dp.toPx() }
+    val minSizePx = 8
     Box(
         Modifier
             .offset { IntOffset(l, t) }
@@ -904,27 +1029,44 @@ private fun DraggableRect(
                 var start = latestRegion
                 var accDx = 0f
                 var accDy = 0f
+                var corner = RectCorner.NONE
                 detectDragGestures(
-                    onDragStart = {
+                    onDragStart = { startPos ->
                         start = latestRegion
                         accDx = 0f; accDy = 0f
+                        // 按落点在框内的局部位置判定角命中：近四角则缩放，否则平移。
+                        corner = if (startPos.x <= cornerHitPx || startPos.x >= size.width - cornerHitPx) {
+                            if (startPos.y <= cornerHitPx) RectCorner.TL
+                            else if (startPos.y >= size.height - cornerHitPx) RectCorner.BL
+                            else RectCorner.NONE
+                        } else if (startPos.y <= cornerHitPx || startPos.y >= size.height - cornerHitPx) {
+                            if (startPos.x >= size.width - cornerHitPx) RectCorner.TR
+                            else if (startPos.x <= cornerHitPx) RectCorner.TL
+                            else RectCorner.NONE
+                        } else RectCorner.NONE
                         onDragStart()
                     },
                     onDragEnd = {
                         val dx = accDx / boxW * 100.0
                         val dy = accDy / boxH * 100.0
-                        onDragEnd(start.copy(
-                            leftPct = (start.leftPct + dx).coerceIn(0.0, 100.0),
-                            rightPct = (start.rightPct + dx).coerceIn(0.0, 100.0),
-                            topPct = (start.topPct + dy).coerceIn(0.0, 100.0),
-                            bottomPct = (start.bottomPct + dy).coerceIn(0.0, 100.0),
-                        ))
+                        val end = when (corner) {
+                            RectCorner.NONE -> start.copy(
+                                leftPct = (start.leftPct + dx).coerceIn(0.0, 100.0),
+                                rightPct = (start.rightPct + dx).coerceIn(0.0, 100.0),
+                                topPct = (start.topPct + dy).coerceIn(0.0, 100.0),
+                                bottomPct = (start.bottomPct + dy).coerceIn(0.0, 100.0),
+                            )
+                            else -> resized(start, corner, dx, dy, boxW, boxH, minSizePx)
+                        }
+                        onDragEnd(end)
                     },
                 ) { change, dragAmount ->
                     change.consume()
                     accDx += dragAmount.x
                     accDy += dragAmount.y
-                    onDrag(start, accDx / boxW * 100.0, accDy / boxH * 100.0)
+                    if (corner == RectCorner.NONE) {
+                        onDrag(start, accDx / boxW * 100.0, accDy / boxH * 100.0)
+                    }
                 }
             },
     ) {
@@ -937,4 +1079,43 @@ private fun DraggableRect(
             )
         }
     }
+}
+
+/**
+ * v3.2.2 四角缩放：只改命中角，另两角固定；最小尺寸 8px 守卫防止框塌缩到不可读。
+ * 位移先由 px 换算回百分比，再钳到 [0,100] 且保证对边间距不小于最小尺寸对应百分比。
+ */
+private fun resized(
+    start: Region,
+    corner: RectCorner,
+    dxPct: Double,
+    dyPct: Double,
+    boxW: Float,
+    boxH: Float,
+    minSizePx: Int,
+): Region {
+    val minWPct = minSizePx / boxW * 100.0
+    val minHPct = minSizePx / boxH * 100.0
+    var l = start.leftPct; var r = start.rightPct
+    var t = start.topPct; var b = start.bottomPct
+    when (corner) {
+        RectCorner.TL -> {
+            l = (start.leftPct + dxPct).coerceIn(0.0, (start.rightPct - minWPct).coerceAtLeast(0.0))
+            t = (start.topPct + dyPct).coerceIn(0.0, (start.bottomPct - minHPct).coerceAtLeast(0.0))
+        }
+        RectCorner.TR -> {
+            r = (start.rightPct + dxPct).coerceIn((start.leftPct + minWPct).coerceAtMost(100.0), 100.0)
+            t = (start.topPct + dyPct).coerceIn(0.0, (start.bottomPct - minHPct).coerceAtLeast(0.0))
+        }
+        RectCorner.BL -> {
+            l = (start.leftPct + dxPct).coerceIn(0.0, (start.rightPct - minWPct).coerceAtLeast(0.0))
+            b = (start.bottomPct + dyPct).coerceIn((start.topPct + minHPct).coerceAtMost(100.0), 100.0)
+        }
+        RectCorner.BR -> {
+            r = (start.rightPct + dxPct).coerceIn((start.leftPct + minWPct).coerceAtMost(100.0), 100.0)
+            b = (start.bottomPct + dyPct).coerceIn((start.topPct + minHPct).coerceAtMost(100.0), 100.0)
+        }
+        RectCorner.NONE -> Unit
+    }
+    return start.copy(leftPct = l, rightPct = r, topPct = t, bottomPct = b)
 }

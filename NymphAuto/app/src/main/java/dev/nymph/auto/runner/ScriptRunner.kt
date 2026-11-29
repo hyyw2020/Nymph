@@ -821,6 +821,13 @@ class ScriptRunner(
                     } else emptyList()
 
                     if (canvasPoints.isNotEmpty()) {
+                        // v3.2.2 同时执行：从 script.canvas.points 读 startAfter 分组（-2=同组同时）。
+                        // 编译产物（Action）逐字不动；分组信息只在运行期取自源 canvas。
+                        val canvasPts = script.canvas?.points.orEmpty()
+                        val groupEnabled = canvasPts.any { it.startAfter == -2 }
+                        // pending：命中点位的解析结果（PCT 坐标 + 对应 canvas 点位），待批 flush。
+                        data class Resolved(val pIdx: Int, val action: dev.nymph.auto.core.model.Action, val xPct: Double, val yPct: Double)
+                        val pending = mutableListOf<Resolved>()
                         for (pIdx in canvasPoints) {
                             val p = actions[pIdx]
                             val prule = p.sceneRule ?: SceneRule()
@@ -850,7 +857,8 @@ class ScriptRunner(
                                     val corrected = p.copy(x = cx, y = cy, unit = CoordUnit.PCT)
                                     onLog("场景命中 → 点位「${p.desc}」${p.type} @ ${String.format(Locale.US, "%.1f", cx)}% , " +
                                         "${String.format(Locale.US, "%.1f", cy)}%（合取同帧 · 相对偏移${if (turns != 0) " · 已旋回" else ""}）")
-                                    runAction(corrected, script, sceneGatePreChecked = true, ruleIndex = pIdx)
+                                    if (groupEnabled) pending += Resolved(pIdx, corrected, cx, cy)
+                                    else runAction(corrected, script, sceneGatePreChecked = true, ruleIndex = pIdx)
                                 }
                                 is SceneClickResolution.Absolute -> {
                                     // 显式 useAbsolute 点位：绝对 PCT 存于拾取几何，旋回当前屏幕。
@@ -860,7 +868,66 @@ class ScriptRunner(
                                     val corrected = p.copy(x = ax, y = ay, unit = CoordUnit.PCT)
                                     onLog("场景命中 → 点位「${p.desc}」${p.type} @ ${String.format(Locale.US, "%.1f", ax)}% , " +
                                         "${String.format(Locale.US, "%.1f", ay)}%（显式绝对兜底）")
-                                    runAction(corrected, script, sceneGatePreChecked = true, ruleIndex = pIdx)
+                                    if (groupEnabled) pending += Resolved(pIdx, corrected, ax, ay)
+                                    else runAction(corrected, script, sceneGatePreChecked = true, ruleIndex = pIdx)
+                                }
+                            }
+                        }
+                        // v3.2.2 到齐后成批 flush：不靠毫秒窗口，本轮全部命令已收齐（确定性最高）。
+                        if (groupEnabled && pending.isNotEmpty()) {
+                            val f = frame ?: run {
+                                onAbnormal?.invoke("无法获取屏幕尺寸（同组派发中止）")
+                                throw ScriptAbort("无法获取屏幕尺寸")
+                            }
+                            val commands = pending.map { r ->
+                                val cp = canvasPts.getOrNull(r.pIdx)
+                                val isGroup = cp?.startAfter == -2
+                                val (xPx, yPx) = resolveXY(r.xPct, r.yPct, CoordUnit.PCT, f)
+                                val (x2Px, y2Px) = resolveXY(r.action.x2, r.action.y2, CoordUnit.PCT, f)
+                                val kind = when (r.action.type) {
+                                    ActionType.LONG_PRESS -> dev.nymph.auto.core.runner.GroupDispatch.Kind.LONG_PRESS
+                                    ActionType.SWIPE -> dev.nymph.auto.core.runner.GroupDispatch.Kind.SWIPE
+                                    else -> dev.nymph.auto.core.runner.GroupDispatch.Kind.TAP
+                                }
+                                dev.nymph.auto.core.runner.GroupDispatch.PointerCommand(
+                                    pointIndex = r.pIdx, xPx = xPx, yPx = yPx,
+                                    delayMs = if (isGroup) 0L else cp?.waitMs?.coerceAtLeast(0L) ?: 0L,
+                                    durationMs = if (kind == dev.nymph.auto.core.runner.GroupDispatch.Kind.SWIPE)
+                                        r.action.durationMs.coerceAtLeast(1L)
+                                    else r.action.holdMs.coerceAtLeast(1L),
+                                    groupKey = if (isGroup) 0 else -1,
+                                    kind = kind, x2Px = x2Px, y2Px = y2Px,
+                                )
+                            }
+                            val batchByIndex = pending.associateBy { it.pIdx }
+                            for (batch in dev.nymph.auto.core.runner.GroupDispatch.plan(commands)) {
+                                if (batch.simultaneous) {
+                                    when (dev.nymph.auto.core.runner.GroupDispatch.validate(batch)) {
+                                        dev.nymph.auto.core.runner.GroupDispatch.Reject.NONE -> {
+                                            val ok = gesture.dispatchBatch(batch.commands)
+                                            if (!ok) {
+                                                failLoudSkip("group-dispatch", "同组手势派发被系统取消或超限，本组不点击")
+                                                stats.skip += batch.commands.size
+                                            }
+                                            onLog("同组派发：${batch.commands.size} stroke，一次 dispatch，完成 ${batch.finishMs}ms")
+                                        }
+                                        else -> {
+                                            // 平台边界拒绝：按预设降级为逐条串行（不静默改时序）。
+                                            onLog("同组派发超出平台限制，降级为逐条串行")
+                                            batch.commands.forEach { c ->
+                                                batchByIndex[c.pointIndex]?.let {
+                                                    runAction(it.action, script, sceneGatePreChecked = true, ruleIndex = it.pIdx)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // 非组命令：原路径原样派发，零回归。
+                                    batch.commands.forEach { c ->
+                                        batchByIndex[c.pointIndex]?.let {
+                                            runAction(it.action, script, sceneGatePreChecked = true, ruleIndex = it.pIdx)
+                                        }
+                                    }
                                 }
                             }
                         }
