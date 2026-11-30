@@ -2,6 +2,8 @@
 package dev.nymph.auto.ui.compose
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,7 +63,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import dev.nymph.auto.core.editor.ActionEditGuard
 import dev.nymph.auto.core.editor.RoiApplier
 import dev.nymph.auto.core.importer.ScriptCodec
-import dev.nymph.auto.core.design.SceneCanvas
 import dev.nymph.auto.core.model.Action
 import dev.nymph.auto.core.model.ActionType
 import dev.nymph.auto.core.model.Combine
@@ -78,6 +79,9 @@ import dev.nymph.auto.ui.PickerMode
 import dev.nymph.auto.ui.PickerRegion
 import dev.nymph.auto.ui.PickerResult
 import dev.nymph.auto.ui.compose.AppViewModel
+import dev.nymph.auto.ui.sceneworkbench.SceneWorkbenchActivity
+import dev.nymph.auto.ui.sceneworkbench.WorkbenchSession
+import android.content.Intent
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -111,8 +115,7 @@ fun EditorScreen(
     onSave: (Script) -> Unit,
     /** v3.1.2：静默落盘——写盘但不退出编辑器、不弹提示，供抓帧瞬间/返回时防丢调用。 */
     onSilentSave: (Script) -> Unit = {},
-    /** v2.8.0：把当前脚本切到系统级悬浮编辑器（可浮在其他 APP 上）。 */
-    onFloatEdit: (String) -> Unit = {},
+    // v3.3.1（#5）：onFloatEdit 参数随悬浮编辑功能整体删除。
 ) {
     BackHandler { onBack() }
     val context = LocalContext.current
@@ -122,8 +125,7 @@ fun EditorScreen(
     var draft by remember { mutableStateOf<Action?>(null) }
     // v3.0.1：图片特征截取对话框（框选→原画质裁剪→存脚本→缩略图可查看）
     var showFeatureCapture by remember { mutableStateOf(false) }
-    // v3.0.2：场景画布编辑器（抓原画质整帧当画布 → 画布上框特征/限制区/落点 → 随脚本留存可再编辑）
-    var showSceneCanvas by remember { mutableStateOf(false) }
+    // v3.0.2：场景画布编辑器 → v3.3.1 起迁入 SceneWorkbenchActivity（见 openSceneWorkbench）。
 
     var sourceMode by remember { mutableStateOf(false) }
     var sourceText by remember { mutableStateOf(ScriptCodec.encode(initial)) }
@@ -275,46 +277,25 @@ fun EditorScreen(
         return
     }
 
-    // ADR-075：单一工作台——与源码视图同构，early-return 独占整屏。
-    // 修复「界面重合」：此前本分支与步骤视图同处一个 Composable 作用域，两个
-    // Column(fillMaxSize) 被同时组合、层叠绘制，底层「未命名脚本/执行1次」等透出。
-    // 采用 early-return 后，工作台与步骤视图互斥，任一时刻只组合其一。
-    if (showSceneCanvas) {
-        // v3.1.2：画布写回+落盘的单一真源。onConfirm（显式保存）与 onAutoSave（抓帧瞬间/
-        // 返回防丢）共用同一 mergeInto，杜绝两套逻辑漂移。差别仅在是否 pushUndo/关闭页面。
-        fun persistCanvas(
-            canvas: SceneCanvas,
-            updatedAssets: Map<String, String>,
-            method: dev.nymph.auto.core.model.GlobalVerifyMethod,
-            similarity: Int,
-        ) {
-            // v3.0.4：画布仅作可视化编辑视图，保存时编译进现有 Action/sceneRule。
-            // 编译 + 合并统一走 SceneCanvas.mergeInto（测试共用同一函数，杜绝门控绕过）。
-            // N5 整图校验配置写回 Script 级字段（不进 canvas、不进运行链模型）。
-            scriptBase = SceneCanvas.mergeInto(scriptBase, canvas, updatedAssets).copy(
-                globalMethod = method,
-                globalVerifySimilarity = similarity.coerceIn(1, 100),
-            )
-            // 静默落盘：抓到图即写盘，返回/进程被回收都不丢；不退出编辑器、不弹提示。
+    // v3.3.1（P3 写入口收敛）：场景工作台迁入 SceneWorkbenchActivity（for-result）。
+    // 旧对话框宿主与 mergeInto 双写路径一并移除；保存回传统一走 WorkbenchSession
+    // （进程内缓冲，规避 Base64 assets 走 Intent extras 的 Binder 1MB 上限）。
+    // 等价性（同一 mergeInto 编译链）由 WorkbenchMigrationGateTest 锁死。
+    val workbenchLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        WorkbenchSession.consumeSaved()?.let { saved ->
+            pushUndo()
+            restore(saved)
             onSilentSave(buildScript())
         }
-        SceneCanvasEditorDialog(
-            initial = scriptBase.canvas,
-            initialAssets = scriptBase.assets,
-            globalMethod = scriptBase.globalMethod,
-            globalVerifySimilarity = scriptBase.globalVerifySimilarity,
-            onDismiss = { showSceneCanvas = false },
-            onAutoSave = { canvas, updatedAssets, method, similarity ->
-                persistCanvas(canvas, updatedAssets, method, similarity)
-            },
-            onConfirm = { canvas, updatedAssets, method, similarity ->
-                pushUndo()
-                persistCanvas(canvas, updatedAssets, method, similarity)
-                showSceneCanvas = false
-            },
-        )
-        return
     }
+
+    fun openSceneWorkbench() {
+        WorkbenchSession.pendingScript = buildScript()
+        workbenchLauncher.launch(Intent(context, SceneWorkbenchActivity::class.java))
+    }
+
 
     // ------------------------------------------------------------ 步骤视图
     Column(Modifier.fillMaxSize()) {
@@ -373,15 +354,8 @@ fun EditorScreen(
                             },
                         )
                         // v2.8.0：先落盘再切系统悬浮窗，保证悬浮编辑器读到的是最新稿件
-                        DropdownMenuItem(
-                            text = { Text("悬浮编辑") },
-                            onClick = {
-                                moreExpanded = false
-                                val s = buildScript()
-                                onSave(s)
-                                onFloatEdit(s.name)
-                            },
-                        )
+                        // v3.3.1（#5）：悬浮编辑功能整体下线——入口删除，能力由场景
+                        // 工作台（页面内常驻按钮抓帧）承接；FloatingEditorService 已删除。
                     }
                 }
             },
@@ -526,7 +500,7 @@ fun EditorScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 4.dp),
-            onClick = { showSceneCanvas = true },
+            onClick = { openSceneWorkbench() },
         ) {
             Row(
                 Modifier.padding(horizontal = 14.dp, vertical = 12.dp),

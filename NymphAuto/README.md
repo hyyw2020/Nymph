@@ -2,7 +2,7 @@
 
 对标 **自动精灵 v26.5.0** 的离线自动化脚本工具：无障碍被动事件录制 + `.zjs` 脚本回放 + QuickJS 脚本引擎 + 端侧 AI/OCR。
 
-当前版本 **v3.3.0（versionCode 85）**，minSdk 26 / targetSdk 36 / compileSdk 36，纯 `arm64-v8a`。
+当前版本 **v3.3.1（versionCode 86）**，minSdk 26 / targetSdk 36 / compileSdk 36，纯 `arm64-v8a`。
 
 > **v3.2.5 是「v3.2.4 源码审计回执」的修复版**：逐条核验审计报告（基于不完整 ZIP）后，修 4 处确证缺陷——① 多击 `planMultiTap` 的 `gapMs` 未约束，极大值下 `hold+gapMs` / `times*(hold+gapMs)` Long 溢出变负、绕过时长校验，`stroke.startTime` 变负打断脚本，改溢出安全 `safeAdd` + 负值/超限整体拒绝；② 多指 `planMultiFinger` 未拒负 `startDelayMs`、未防 `delayStart+duration` 溢出、未判总时长且边构建边校验，改先整批校验再构建；③ `dispatch()` 协程被取消（停止/新一轮）时漏登记在途手势窗口，快速停止再启动会让新手势取消仍在执行的旧手势，改为取消分支也登记 `inflightUntilMs` 让路；④ `OnnxOcrEngine.resolve` 复制模型时输出流未关闭，改 `use` + `flush` 杜绝描述符泄漏与半成品模型。另 2 项（RunnerService 主线程同步初始化 OCR、统一资源仲裁器）经核验属实但属结构性重构，本环境无 Java/Gradle 无法编译回归，**缓办**并记入 ADR-079 待构建环境就位后处理。新增静态门禁 `V325GestureOverflowGateTest`。**验证边界**：本版改动未经编译与单测回归，真机行为未验证。详见 `ENGINEERING.md` ADR-079。
 

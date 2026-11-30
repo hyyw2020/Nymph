@@ -14,7 +14,8 @@ import kotlin.math.min
  *  - 点击 → 直接 [onToggle]（开始/暂停/继续，A 方案「点击即启停」）；
  *  - 长按 → [onShowPanel] 展开紧凑控制条，长按时长内移动则判为拖动、不出面板；
  *  - 拖动 → 移动位置，面板跟随。
- * 相机取景已拆分为独立的 [CameraBall] 控件，二者在进程内并存、互不引用，
+ * 相机取景（原 [dev.nymph.auto.ui.CameraBall]，v3.3.1 已随建档悬浮取景链删除）
+ * 与运行球互不引用；运行球仅承载启停语义，
  * 杜绝 ADR-075 时代「一个球两种互斥模式」带来的误触与语义耦合。
  */
 class FloatBall(context: Context) : View(context) {

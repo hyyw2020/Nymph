@@ -1,517 +1,874 @@
+// SPDX-License-Identifier: MIT
 package dev.nymph.auto.ui.sceneworkbench
 
 import android.graphics.Bitmap
-import android.graphics.RectF
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import dev.nymph.auto.model.*
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
+import dev.nymph.auto.core.design.SceneBoard
+import dev.nymph.auto.core.design.SceneCanvas
+import dev.nymph.auto.core.design.SceneCanvas.CanvasPoint
+import dev.nymph.auto.core.design.SceneCanvas.PointGesture
+import dev.nymph.auto.core.model.Combine
+import dev.nymph.auto.core.model.GlobalVerifyMethod
+import dev.nymph.auto.core.model.Region
+import dev.nymph.auto.ui.compose.sceneStatusColors
+import kotlin.math.abs
 
 /**
- * Unified Scene Workbench.
+ * 场景工作台（#1～#6 迁移版）。数据真源为 core `SceneCanvas`，全部业务在
+ * `SceneWorkbenchViewModel`；本文件只做渲染与手势分发。
  *
- * - Full-res artwork as background (never downsampled for logic).
- * - Feature boxes + numbered pointers always visible, multi-select, drag/resize/delete.
- * - Contextual inspector on the right / bottom.
- * - Explicit Action-binding mode.
- * - Live threshold feedback (heat / pass-fail) while slider drags.
+ * 已裁决的交互改动：
+ * - #1：抓帧触发器是页面内顶栏常驻按钮（与方向无关），不再依赖相机球悬浮窗。
+ * - #2：全部颜色绑定语义 token（MaterialTheme.colorScheme / sceneStatusColors），
+ *   状态必须同时有文字 / 数值 / 线型承载，颜色只作冗余编码。
+ * - #3：`points` 为空且无底图 → 零 marker 零热区；旧脚本（有底图无 points）显示
+ *   带编号「旧」的兼容落点，绝不接受无编号圆点。
+ * - #4：clickZone（蓝框搜索区）UI 与编辑入口整体删除，字段由数据层原样透传。
+ * - #6：方向绑定 UI 与写入路径删除，保存时由 WorkbenchSaver 归一为 ANY。
+ * - #7：阈值旁显示「预览校验 · 算法 · 当前分/阈值 · ✓/✕」，stale 分数明示。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SceneWorkbenchScreen(
     viewModel: SceneWorkbenchViewModel,
-    onClose: () -> Unit = {},
-    onSave: (SceneDocument) -> Unit = {}
+    onClose: () -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
-    val doc = state.document
-    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    val density = LocalDensity.current
+    val bgBitmap by viewModel.bgBitmap.collectAsState()
+    val status = sceneStatusColors()
 
-    // Scale factor: display size -> full-res artwork
-    val scaleX = if (canvasSize.width > 0 && doc.canvasWidthPx > 0)
-        doc.canvasWidthPx.toFloat() / canvasSize.width else 1f
-    val scaleY = if (canvasSize.height > 0 && doc.canvasHeightPx > 0)
-        doc.canvasHeightPx.toFloat() / canvasSize.height else 1f
+    Column(Modifier.fillMaxSize()) {
+        TopAppBar(
+            title = { Text("场景工作台") },
+            navigationIcon = {
+                // 返回即保存：与旧版「返回前先静默落盘」语义一致，用户直接返回不丢场景。
+                IconButton(onClick = {
+                    viewModel.persist(auto = true)
+                    onClose()
+                }) {
+                    Icon(Icons.Filled.Close, contentDescription = "返回并保存")
+                }
+            },
+            actions = {
+                // #1：抓帧按钮页面内常驻，横竖屏均可见可操作；状态文字明示抓帧中。
+                Button(
+                    onClick = { viewModel.grabFrame() },
+                    enabled = !state.grabbing,
+                ) {
+                    Text(
+                        if (state.grabbing) "抓帧中…"
+                        else if (state.canvas.hasBackground()) "重新抓画布"
+                        else "抓取当前画面"
+                    )
+                }
+            },
+        )
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0D0D12))) {
-        // Top bar
-        Row(
-            Modifier.fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            TextButton(onClick = onClose) { Text("取消", color = Color(0xFF80CBC4)) }
-            Spacer(Modifier.weight(1f))
             Text(
-                "场景工作台",
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 18.sp
+                "抓一张当前画面作底图，然后在图上拾取点击坐标、框住要识别的元素。画面会自动保存，可随时回来继续编辑。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
             )
-            Spacer(Modifier.weight(1f))
-            Button(
-                onClick = { onSave(doc) },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF26A69A))
-            ) { Text("保存") }
-        }
 
-        // Toolbar
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            AssistChip(
-                onClick = { /* re-capture via pipeline / FloatingEditorService */ },
-                label = { Text("重新抓画布") }
-            )
-            AssistChip(
-                onClick = {
-                    // Add pointer at center of current view
-                    val cx = doc.canvasWidthPx / 2f
-                    val cy = doc.canvasHeightPx / 2f
-                    viewModel.addPointer(cx, cy)
-                },
-                label = { Text("+ 拾取坐标") }
-            )
-            FilterChip(
-                selected = state.actionBindingMode,
-                onClick = { viewModel.setActionBindingMode(!state.actionBindingMode) },
-                label = { Text(if (state.actionBindingMode) "绑定中…" else "动作绑定") }
-            )
-        }
-
-        Row(Modifier.weight(1f).fillMaxWidth()) {
-            // Canvas
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .background(Color.Black)
-                    .onSizeChanged { canvasSize = it }
-                    .pointerInput(doc, state.selectedPointerIds, state.selectedFeatureIds) {
-                        detectTapGestures(
-                            onTap = { offset ->
-                                val ax = offset.x * scaleX
-                                val ay = offset.y * scaleY
-                                // Hit-test features first, then pointers
-                                val hitFeature = doc.features.findLast { f ->
-                                    val r = f.rect.toRectF()
-                                    r.contains(ax, ay)
-                                }
-                                if (hitFeature != null) {
-                                    viewModel.selectFeatures(setOf(hitFeature.id))
-                                    return@detectTapGestures
-                                }
-                                val hitPointer = doc.pointers.findLast { p ->
-                                    val dx = ax - p.x
-                                    val dy = ay - p.y
-                                    dx * dx + dy * dy <= (p.range.radiusPx * 2.5f).let { it * it }
-                                }
-                                if (hitPointer != null) {
-                                    viewModel.selectPointers(setOf(hitPointer.id))
-                                } else {
-                                    viewModel.clearSelection()
-                                }
-                            },
-                            onLongPress = { offset ->
-                                val ax = offset.x * scaleX
-                                val ay = offset.y * scaleY
-                                viewModel.addPointer(ax, ay)
-                            }
-                        )
-                    }
-            ) {
-                SceneCanvas(
-                    document = doc,
-                    selectedPointerIds = state.selectedPointerIds,
-                    selectedFeatureIds = state.selectedFeatureIds,
-                    liveMatches = state.liveMatches,
-                    displayScaleX = 1f / scaleX,
-                    displayScaleY = 1f / scaleY,
-                    onPointerDrag = { id, nx, ny ->
-                        viewModel.updatePointer(id) { it.copy(x = nx, y = ny) }
-                    },
-                    onFeatureDragResize = { id, rect ->
-                        viewModel.moveResizeFeature(id, rect)
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+            // 同屏三态切换：拾取坐标 / 框特征 / 整图校验
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = state.tab == 0, onClick = { viewModel.setTab(0) }, label = { Text("拾取坐标") })
+                FilterChip(selected = state.tab == 1, onClick = { viewModel.setTab(1) }, label = { Text("框特征") })
+                FilterChip(selected = state.tab == 2, onClick = { viewModel.setTab(2) }, label = { Text("整图校验") })
             }
 
-            // Contextual inspector
-            InspectorPanel(
-                state = state,
-                viewModel = viewModel,
-                modifier = Modifier
-                    .width(280.dp)
-                    .fillMaxHeight()
-                    .background(Color(0xFF16161E))
-                    .verticalScroll(rememberScrollState())
-                    .padding(12.dp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.tab == 1) {
+                    TextButton(onClick = { viewModel.addFeature() }, enabled = state.canvas.hasBackground()) {
+                        Text("+ 加特征框")
+                    }
+                }
+                if (state.tab == 0) {
+                    TextButton(onClick = { viewModel.addPoint() }, enabled = state.canvas.hasBackground()) {
+                        Text("+ 拾取坐标")
+                    }
+                }
+            }
+
+            val bmp = bgBitmap
+            if (bmp != null) {
+                WorkbenchCanvasBoard(
+                    bitmap = bmp,
+                    canvas = state.canvas,
+                    liveResults = state.liveResults,
+                    liveStale = state.liveStale,
+                    selectedFeature = state.selectedFeature,
+                    selectedPoint = state.selectedPoint,
+                    onSelectFeature = viewModel::selectFeature,
+                    onSelectPoint = viewModel::selectPoint,
+                    onFeatureRect = viewModel::updateFeatureRect,
+                    onFeatureTemplate = { index, rect ->
+                        viewModel.applyFeatureTemplate(index, rect)
+                    },
+                    onPointMove = { index, x, y ->
+                        if (index in state.canvas.points.indices) {
+                            // 按索引更新点位归一化坐标 + 原画像素真源（v3.1.4 拖拽修复口径）。
+                            viewModel.updatePoint(index) { it.copy(x = x, y = y) }
+                            val px = if (state.canvas.widthPx > 0) (x / 100.0 * state.canvas.widthPx).toInt() else -1
+                            val py = if (state.canvas.heightPx > 0) (y / 100.0 * state.canvas.heightPx).toInt() else -1
+                            viewModel.updatePoint(index) { it.copy(xPx = px, yPx = py) }
+                        } else {
+                            // 旧脚本单落点兼容分支（points 为空、有底图）。
+                            viewModel.updateLegacyPoint(x, y)
+                        }
+                    },
+                )
+            } else {
+                // #3：无底图 → 纯占位提示，零 marker 零拖拽热区零兼容落点圆环。
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(180.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (state.grabbing) "抓取中…" else "尚无画布，点顶部「抓取当前画面」",
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+
+            // ── 框特征态（tab==1）
+            if (state.tab == 1) {
+                FeaturePanel(state, viewModel)
+            }
+
+            // ── 拾取坐标态（tab==0）
+            if (state.tab == 0) {
+                PointPanel(state, viewModel)
+            }
+
+            // ── 整图门态（tab==2）
+            if (state.tab == 2) {
+                GlobalVerifyPanel(state, viewModel)
+            }
+
+            if (state.message.isNotBlank()) {
+                Text(state.message, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface)
+            }
+
+            // 保存门槛提示：明确告知还差什么。
+            if (!state.canSave && state.canvas.hasBackground()) {
+                val missing = buildList {
+                    if (state.canvas.points.isEmpty()) add("拾取至少一个点击坐标")
+                    if (state.canvas.features.isEmpty()) add("框选至少一个识别特征")
+                }
+                if (missing.isNotEmpty()) {
+                    Text(
+                        "还差：${missing.joinToString("、")}即可保存",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+        }
+
+        // 底部保存条：整图门配置一并写回 Script（经 WorkbenchSaver 唯一写入口）。
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TextButton(onClick = {
+                viewModel.persist(auto = true)
+                onClose()
+            }) { Text("取消") }
+            Button(
+                enabled = state.canSave,
+                onClick = { viewModel.persist(auto = false) },
+            ) { Text("保存") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 画布本体：底图 + 可拖拽特征框 + 编号点位。所有几何以百分比运算，与显示尺寸解耦。
+// ---------------------------------------------------------------------------
+@Composable
+private fun WorkbenchCanvasBoard(
+    bitmap: Bitmap,
+    canvas: SceneCanvas,
+    liveResults: Map<String, ValidationResult>,
+    liveStale: Boolean,
+    selectedFeature: Int,
+    selectedPoint: Int,
+    onSelectFeature: (Int) -> Unit,
+    onSelectPoint: (Int) -> Unit,
+    onFeatureRect: (Int, Region) -> Unit,
+    onFeatureTemplate: (Int, Region) -> Unit,
+    onPointMove: (Int, Double, Double) -> Unit,
+) {
+    var boxW by remember { mutableFloatStateOf(1f) }
+    var boxH by remember { mutableFloatStateOf(1f) }
+    val density = LocalDensity.current
+    val status = sceneStatusColors()
+    val primaryColor = MaterialTheme.colorScheme.primary
+
+    val latestPoints by rememberUpdatedState(canvas.points)
+    val imgW = bitmap.width.coerceAtLeast(1)
+    val imgH = bitmap.height.coerceAtLeast(1)
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .aspectRatio(imgW.toFloat() / imgH)
+            .background(Color.Black)
+            .onSizeChanged { boxW = it.width.toFloat(); boxH = it.height.toFloat() },
+    ) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = "场景画布底图",
+            contentScale = ContentScale.FillWidth,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        // 特征框——拖拽整体平移、四角缩放（实时回填）；选中项高亮。
+        canvas.features.forEachIndexed { i, f ->
+            val live = liveResults[f.id]
+            DraggableRect(
+                region = f.region,
+                boxW = boxW, boxH = boxH,
+                // 语义色 + 文字/数值冗余编码（#2）：命中✓/未命中✕ + 分数，不只靠颜色。
+                color = when {
+                    live != null && live.passed -> status.success
+                    live != null && !live.passed -> status.error
+                    selectedFeature == i -> MaterialTheme.colorScheme.tertiary
+                    else -> status.candidate
+                },
+                label = buildString {
+                    append(f.label.ifBlank { "特征${i + 1}" })
+                    append(if (f.templateKey.isNotBlank()) "·模板已裁" else "·未裁模板")
+                    if (live != null) {
+                        append(" ${live.algorithm} ${live.scorePct}%/${live.thresholdPct}% ")
+                        append(if (liveStale) "⏳重算中" else if (live.passed) "✓" else "✕")
+                    }
+                },
+                onDragStart = { onSelectFeature(i) },
+                onDrag = { startRegion, dxPct, dyPct ->
+                    onFeatureRect(i, startRegion.copy(
+                        leftPct = (startRegion.leftPct + dxPct).coerceIn(0.0, 100.0),
+                        rightPct = (startRegion.rightPct + dxPct).coerceIn(0.0, 100.0),
+                        topPct = (startRegion.topPct + dyPct).coerceIn(0.0, 100.0),
+                        bottomPct = (startRegion.bottomPct + dyPct).coerceIn(0.0, 100.0),
+                    ))
+                },
+                onDragEnd = { endRegion -> onFeatureTemplate(i, endRegion) },
             )
         }
 
-        // Bottom status
+        // 编号落点（#3）：points 为空时不渲染任何 marker（含兼容圆环）。
+        val hitHalfPx = with(density) { 22.dp.toPx() }.toInt()
+        canvas.points.forEachIndexed { i, p ->
+            val px = (p.x / 100.0 * boxW).toInt()
+            val py = (p.y / 100.0 * boxH).toInt()
+            val markerColor = if (selectedPoint == i) primaryColor else primaryColor.copy(alpha = 0.75f)
+            Box(
+                Modifier
+                    .offset { IntOffset(px - hitHalfPx, py - hitHalfPx) }
+                    .size(44.dp)
+                    .pointerInput(p.id) {
+                        // 手势起点百分比快照，累计 dragAmount 算绝对坐标（避免逐帧冻结旧基准）。
+                        var startX = p.x
+                        var startY = p.y
+                        var accDx = 0f
+                        var accDy = 0f
+                        detectDragGestures(
+                            onDragStart = {
+                                latestPoints.getOrNull(i)?.let { fresh ->
+                                    startX = fresh.x; startY = fresh.y
+                                }
+                                accDx = 0f; accDy = 0f
+                                onSelectPoint(i)
+                            },
+                        ) { change, dragAmount ->
+                            change.consume()
+                            accDx += dragAmount.x
+                            accDy += dragAmount.y
+                            onPointMove(
+                                i,
+                                (startX + accDx / boxW * 100.0).coerceIn(0.0, 100.0),
+                                (startY + accDy / boxH * 100.0).coerceIn(0.0, 100.0),
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(24.dp)
+                        .border(2.dp, markerColor, RoundedCornerShape(50)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        SceneCanvas.circledOrdinal(p.displayOrdinal(i)),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+        // 旧画布脚本（有底图、无 points）显示带编号「旧」的兼容落点，idx=-1 走宿主兼容分支；
+        // 拖动即写 pointX/pointY（编译层老画布单 TAP 路径，行为与旧版一致）。
+        if (canvas.points.isEmpty()) {
+            val px = (canvas.pointX / 100.0 * boxW).toInt()
+            val py = (canvas.pointY / 100.0 * boxH).toInt()
+            Box(
+                Modifier
+                    .offset { IntOffset(px - hitHalfPx, py - hitHalfPx) }
+                    .size(44.dp)
+                    .pointerInput(Unit) {
+                        var startX = canvas.pointX
+                        var startY = canvas.pointY
+                        var accDx = 0f
+                        var accDy = 0f
+                        detectDragGestures(
+                            onDragStart = { accDx = 0f; accDy = 0f },
+                        ) { change, dragAmount ->
+                            change.consume()
+                            accDx += dragAmount.x
+                            accDy += dragAmount.y
+                            onPointMove(
+                                -1,
+                                (startX + accDx / boxW * 100.0).coerceIn(0.0, 100.0),
+                                (startY + accDy / boxH * 100.0).coerceIn(0.0, 100.0),
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(24.dp)
+                        .border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(50)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("旧", color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 特征框：可拖拽、可四角缩放的百分比矩形（旧版 DraggableRect 迁移）。
+// ---------------------------------------------------------------------------
+@Composable
+private fun DraggableRect(
+    region: Region,
+    boxW: Float,
+    boxH: Float,
+    color: Color,
+    label: String = "",
+    onDragStart: () -> Unit = {},
+    onDrag: (start: Region, dxPct: Double, dyPct: Double) -> Unit,
+    onDragEnd: (end: Region) -> Unit = {},
+) {
+    val density = LocalDensity.current
+    val latestRegion by rememberUpdatedState(region)
+    val l = (region.leftPct / 100.0 * boxW).toInt()
+    val t = (region.topPct / 100.0 * boxH).toInt()
+    val w = ((region.rightPct - region.leftPct) / 100.0 * boxW).toInt().coerceAtLeast(8)
+    val h = ((region.bottomPct - region.topPct) / 100.0 * boxH).toInt().coerceAtLeast(8)
+    val wDp = with(density) { w.toDp() }
+    val hDp = with(density) { h.toDp() }
+    // 四角命中半径 24dp；最小尺寸 8px 守卫防塌缩（旧版 resized 同口径）。
+    val cornerHitPx = with(density) { 24.dp.toPx() }
+    val minSizePx = 8
+    Box(
+        Modifier
+            .offset { IntOffset(l, t) }
+            .size(wDp, hDp)
+            .border(2.dp, color)
+            .pointerInput(Unit) {
+                var start = latestRegion
+                var accDx = 0f
+                var accDy = 0f
+                var corner = RectCorner.NONE
+                detectDragGestures(
+                    onDragStart = { startPos ->
+                        start = latestRegion
+                        accDx = 0f; accDy = 0f
+                        corner = if (startPos.x <= cornerHitPx || startPos.x >= size.width - cornerHitPx) {
+                            if (startPos.y <= cornerHitPx) RectCorner.TL
+                            else if (startPos.y >= size.height - cornerHitPx) RectCorner.BL
+                            else RectCorner.NONE
+                        } else if (startPos.y <= cornerHitPx || startPos.y >= size.height - cornerHitPx) {
+                            if (startPos.x >= size.width - cornerHitPx) RectCorner.TR
+                            else if (startPos.x <= cornerHitPx) RectCorner.TL
+                            else RectCorner.NONE
+                        } else RectCorner.NONE
+                        onDragStart()
+                    },
+                    onDragEnd = {
+                        val dx = accDx / boxW * 100.0
+                        val dy = accDy / boxH * 100.0
+                        val end = when (corner) {
+                            RectCorner.NONE -> start.copy(
+                                leftPct = (start.leftPct + dx).coerceIn(0.0, 100.0),
+                                rightPct = (start.rightPct + dx).coerceIn(0.0, 100.0),
+                                topPct = (start.topPct + dy).coerceIn(0.0, 100.0),
+                                bottomPct = (start.bottomPct + dy).coerceIn(0.0, 100.0),
+                            )
+                            else -> resized(start, corner, dx, dy, boxW, boxH, minSizePx)
+                        }
+                        onDragEnd(end)
+                    },
+                ) { change, dragAmount ->
+                    change.consume()
+                    accDx += dragAmount.x
+                    accDy += dragAmount.y
+                    if (corner == RectCorner.NONE) {
+                        // 拖拽实时回填（#4 门禁要求）：非仅在 onDragEnd 提交。
+                        onDrag(start, accDx / boxW * 100.0, accDy / boxH * 100.0)
+                    } else {
+                        // 缩放也实时回填：按累计位移换算百分比，保持对边间距 ≥ 最小尺寸。
+                        val dxPct = accDx / boxW * 100.0
+                        val dyPct = accDy / boxH * 100.0
+                        onDrag(resized(start, corner, dxPct, dyPct, boxW, boxH, minSizePx), 0.0, 0.0)
+                    }
+                }
+            },
+    ) {
+        if (label.isNotBlank()) {
+            Text(
+                label,
+                color = color,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier
+                    .background(Color.Black.copy(alpha = 0.5f))
+                    .padding(2.dp),
+            )
+        }
+    }
+}
+
+/** 缩放手势命中的角。NONE = 整体平移。 */
+private enum class RectCorner { NONE, TL, TR, BL, BR }
+
+/**
+ * 四角缩放：只改命中角，另两角固定；最小尺寸守卫防塌缩到一条线（#4 门禁）。
+ * 位移先由 px 换算回百分比，再钳到 [0,100] 且保证对边间距不小于最小尺寸。
+ */
+private fun resized(
+    start: Region,
+    corner: RectCorner,
+    dxPct: Double,
+    dyPct: Double,
+    boxW: Float,
+    boxH: Float,
+    minSizePx: Int,
+): Region {
+    val minWPct = minSizePx / boxW * 100.0
+    val minHPct = minSizePx / boxH * 100.0
+    var l = start.leftPct; var r = start.rightPct
+    var t = start.topPct; var b = start.bottomPct
+    when (corner) {
+        RectCorner.TL -> {
+            l = (start.leftPct + dxPct).coerceIn(0.0, (start.rightPct - minWPct).coerceAtLeast(0.0))
+            t = (start.topPct + dyPct).coerceIn(0.0, (start.bottomPct - minHPct).coerceAtLeast(0.0))
+        }
+        RectCorner.TR -> {
+            r = (start.rightPct + dxPct).coerceIn((start.leftPct + minWPct).coerceAtMost(100.0), 100.0)
+            t = (start.topPct + dyPct).coerceIn(0.0, (start.bottomPct - minHPct).coerceAtLeast(0.0))
+        }
+        RectCorner.BL -> {
+            l = (start.leftPct + dxPct).coerceIn(0.0, (start.rightPct - minWPct).coerceAtLeast(0.0))
+            b = (start.bottomPct + dyPct).coerceIn((start.topPct + minHPct).coerceAtMost(100.0), 100.0)
+        }
+        RectCorner.BR -> {
+            r = (start.rightPct + dxPct).coerceIn((start.leftPct + minWPct).coerceAtMost(100.0), 100.0)
+            b = (start.bottomPct + dyPct).coerceIn((start.topPct + minHPct).coerceAtMost(100.0), 100.0)
+        }
+        RectCorner.NONE -> Unit
+    }
+    return start.copy(leftPct = l, rightPct = r, topPct = t, bottomPct = b)
+}
+
+// ---------------------------------------------------------------------------
+// 框特征面板（tab==1）：实时（预览）校验开关 + 特征列表 + 组合/分组编排。
+// ---------------------------------------------------------------------------
+@Composable
+private fun FeaturePanel(
+    state: SceneWorkbenchUiState,
+    viewModel: SceneWorkbenchViewModel,
+) {
+    val status = sceneStatusColors()
+    Text("触发门控 · 框特征（1 个或多个）", fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurface)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Switch(checked = state.liveEnabled, onCheckedChange = { viewModel.setLiveEnabled(it) })
+        Text("实时校验（预览校验 · 拖阈值当场见生效）", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface)
+    }
+    if (state.liveEnabled) {
+        val staleSuffix = if (state.liveStale) " · 分数已过期，重算中…" else ""
         Text(
-            "原画 ${doc.canvasWidthPx}×${doc.canvasHeightPx} · " +
-                "指针 ${doc.pointers.size} · 特征 ${doc.features.size} · " +
-                if (state.isDirty) "未保存" else "已保存",
-            color = Color(0xFF9E9E9E),
-            fontSize = 12.sp,
-            modifier = Modifier.padding(8.dp)
+            "预览校验（非运行期结果）$staleSuffix",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (state.liveStale) status.warning else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    if (state.liveEnabled && state.liveAdvice.isNotBlank()) {
+        Text(state.liveAdvice, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary)
+    }
+    if (state.canvas.features.isEmpty()) {
+        Text("尚未框特征。点上方「+ 加特征框」，在底图上拖出稳定元素。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface)
+    }
+    state.canvas.features.forEachIndexed { i, f ->
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .border(
+                    1.dp,
+                    if (state.selectedFeature == i) MaterialTheme.colorScheme.tertiary else Color.Transparent,
+                )
+                .padding(6.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = state.selectedFeature == i,
+                    onClick = { viewModel.selectFeature(i) },
+                    label = { Text(f.label.ifBlank { "特征${i + 1}" } + if (i == 0) " · 锁点锚" else "") },
+                )
+                Text(if (f.templateKey.isNotBlank()) "模板已裁" else "未裁模板",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { viewModel.removeFeature(i) }) { Text("删") }
+            }
+            val live = state.liveResults[f.id]
+            Text(
+                buildString {
+                    append("相似度 ${f.similarity}%（${SceneBoard.combineLabel(state.canvas.combine)}）")
+                    if (live != null) {
+                        append(" · 预览 ${live.algorithm} ${live.scorePct}% / 阈值 ${live.thresholdPct}% ")
+                        append(if (state.liveStale) "⏳重算中" else if (live.passed) "✓生效中" else "✗未达")
+                    }
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = when {
+                    live == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                    state.liveStale -> status.warning
+                    live.passed -> status.success
+                    else -> status.error
+                },
+            )
+            Slider(
+                value = f.similarity.toFloat(),
+                valueRange = SceneBoard.MIN_SIMILARITY.toFloat()..SceneBoard.MAX_SIMILARITY.toFloat(),
+                onValueChange = { viewModel.updateFeatureSim(i, it.toInt()) },
+            )
+        }
+    }
+    if (state.canvas.features.size > 1) {
+        Text("组合（m 特征同帧合取一次求值）", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Combine.entries.forEach { cb ->
+                FilterChip(
+                    selected = state.canvas.combine == cb,
+                    onClick = { viewModel.setOuterCombine(cb) },
+                    label = { Text(SceneBoard.combineLabel(cb)) },
+                )
+            }
+        }
+        if (state.canvas.combine == Combine.N) {
+            OutlinedTextField(
+                value = state.canvas.minCount.coerceAtLeast(1).toString(),
+                onValueChange = { s ->
+                    val n = s.toIntOrNull()?.coerceIn(1, state.canvas.features.size) ?: 1
+                    viewModel.setMinCount(n)
+                },
+                label = { Text("至少满足几个（N-of-M）") }, singleLine = true,
+            )
+        }
+        HorizontalDivider(Modifier.padding(vertical = 6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = state.nestedEnabled, onCheckedChange = { viewModel.setNestedEnabled(it) })
+            Text("分组组合（支持先分组再组合）", style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface)
+        }
+        if (state.nestedEnabled) {
+            val cut = state.splitAt.coerceIn(1, state.canvas.features.size - 1)
+            Text("前 $cut 个为第一组，其余为第二组", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Slider(
+                value = cut.toFloat(),
+                valueRange = 1f..(state.canvas.features.size - 1).toFloat(),
+                steps = (state.canvas.features.size - 2).coerceAtLeast(0),
+                onValueChange = { viewModel.setSplitAt(it.toInt()) },
+            )
+            Text("第一组内：", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Combine.entries.forEach { cb ->
+                    FilterChip(selected = state.groupACombine == cb,
+                        onClick = { viewModel.setGroupCombine(true, cb) },
+                        label = { Text(SceneBoard.combineLabel(cb)) })
+                }
+            }
+            Text("第二组内：", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Combine.entries.forEach { cb ->
+                    FilterChip(selected = state.groupBCombine == cb,
+                        onClick = { viewModel.setGroupCombine(false, cb) },
+                        label = { Text(SceneBoard.combineLabel(cb)) })
+                }
+            }
+            Text("两组之间按上方「组合」方式合并。任一组含未裁模板的特征时不触发。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(
+            "运行时先校验画面和特征，都匹配了才会按坐标点击；只要有一项对不上就不会动作。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
         )
     }
 }
 
+// ---------------------------------------------------------------------------
+// 拾取坐标面板（tab==0）：逐点手势 / 参数 / 执行关系。
+// ---------------------------------------------------------------------------
 @Composable
-private fun SceneCanvas(
-    document: SceneDocument,
-    selectedPointerIds: Set<String>,
-    selectedFeatureIds: Set<String>,
-    liveMatches: Map<String, LiveMatchSnapshot>,
-    displayScaleX: Float,
-    displayScaleY: Float,
-    onPointerDrag: (String, Float, Float) -> Unit,
-    onFeatureDragResize: (String, RectF) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val bitmap = document.artworkBitmap
-    var dragPointerId by remember { mutableStateOf<String?>(null) }
-    var dragFeatureId by remember { mutableStateOf<String?>(null) }
-    var dragMode by remember { mutableStateOf("move") } // move | resize-br
-
-    Canvas(
-        modifier = modifier.pointerInput(document, selectedPointerIds, selectedFeatureIds) {
-            detectDragGestures(
-                onDragStart = { offset ->
-                    val ax = offset.x / displayScaleX
-                    val ay = offset.y / displayScaleY
-                    // Prefer selected items
-                    val selP = document.pointers.firstOrNull { it.id in selectedPointerIds }
-                    if (selP != null) {
-                        val dx = ax - selP.x
-                        val dy = ay - selP.y
-                        if (dx * dx + dy * dy < (selP.range.radiusPx * 3f).let { it * it }) {
-                            dragPointerId = selP.id
-                            return@detectDragGestures
-                        }
-                    }
-                    val selF = document.features.firstOrNull { it.id in selectedFeatureIds }
-                    if (selF != null) {
-                        val r = selF.rect.toRectF()
-                        // Bottom-right handle
-                        if (kotlin.math.abs(ax - r.right) < 40f && kotlin.math.abs(ay - r.bottom) < 40f) {
-                            dragFeatureId = selF.id
-                            dragMode = "resize-br"
-                        } else if (r.contains(ax, ay)) {
-                            dragFeatureId = selF.id
-                            dragMode = "move"
-                        }
-                    }
-                },
-                onDrag = { change, dragAmount ->
-                    change.consume()
-                    val dax = dragAmount.x / displayScaleX
-                    val day = dragAmount.y / displayScaleY
-                    dragPointerId?.let { id ->
-                        val p = document.pointers.find { it.id == id } ?: return@let
-                        onPointerDrag(id, p.x + dax, p.y + day)
-                    }
-                    dragFeatureId?.let { id ->
-                        val f = document.features.find { it.id == id } ?: return@let
-                        val r = f.rect.toRectF()
-                        val nr = when (dragMode) {
-                            "resize-br" -> RectF(r.left, r.top, r.right + dax, r.bottom + day)
-                            else -> RectF(r.left + dax, r.top + day, r.right + dax, r.bottom + day)
-                        }
-                        // Keep positive size
-                        if (nr.width() > 8f && nr.height() > 8f) {
-                            onFeatureDragResize(id, nr)
-                        }
-                    }
-                },
-                onDragEnd = {
-                    dragPointerId = null
-                    dragFeatureId = null
-                },
-                onDragCancel = {
-                    dragPointerId = null
-                    dragFeatureId = null
-                }
-            )
-        }
-    ) {
-        // Background: full-res bitmap scaled to canvas
-        if (bitmap != null && !bitmap.isRecycled) {
-            drawImage(
-                image = bitmap.asImageBitmap(),
-                dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
-            )
-        } else {
-            drawRect(Color(0xFF1A1A22))
-        }
-
-        // Feature boxes
-        document.features.forEach { box ->
-            val r = box.rect.toRectF()
-            val left = r.left * displayScaleX
-            val top = r.top * displayScaleY
-            val w = r.width() * displayScaleX
-            val h = r.height() * displayScaleY
-            val selected = box.id in selectedFeatureIds
-            val pass = liveMatches[box.id]?.pass
-            val strokeColor = when {
-                pass == true -> Color(0xFF66BB6A)
-                pass == false -> Color(0xFFEF5350)
-                selected -> Color(0xFFFFEE58)
-                else -> Color(0xFF42A5F5)
-            }
-            drawRect(
-                color = strokeColor.copy(alpha = 0.15f),
-                topLeft = Offset(left, top),
-                size = Size(w, h)
-            )
-            drawRect(
-                color = strokeColor,
-                topLeft = Offset(left, top),
-                size = Size(w, h),
-                style = Stroke(width = if (selected) 4f else 2.5f)
-            )
-            // Label + live score
-            val score = liveMatches[box.id]?.score
-            val label = buildString {
-                append(box.label.ifEmpty { "特征" })
-                if (score != null) append(" ${(score * 100).roundToInt()}%")
-            }
-            drawContext.canvas.nativeCanvas.apply {
-                val paint = android.graphics.Paint().apply {
-                    color = android.graphics.Color.WHITE
-                    textSize = 28f
-                    isAntiAlias = true
-                    setShadowLayer(4f, 0f, 0f, android.graphics.Color.BLACK)
-                }
-                drawText(label, left + 6f, top + 30f, paint)
-            }
-            // Resize handle
-            if (selected) {
-                drawCircle(
-                    color = Color.White,
-                    radius = 10f,
-                    center = Offset(left + w, top + h)
-                )
-            }
-        }
-
-        // Pointers ①②③…
-        document.pointers.forEach { p ->
-            val cx = p.x * displayScaleX
-            val cy = p.y * displayScaleY
-            val selected = p.id in selectedPointerIds
-            val r = p.range.radiusPx * displayScaleX
-            drawCircle(
-                color = if (selected) Color(0xFF26A69A) else Color(0xFF00BCD4),
-                radius = r,
-                center = Offset(cx, cy),
-                style = Stroke(width = if (selected) 4f else 2.5f)
-            )
-            drawCircle(
-                color = Color.White.copy(alpha = 0.85f),
-                radius = 18f,
-                center = Offset(cx, cy)
-            )
-            // Circled number
-            val label = when (p.index) {
-                in 1..20 -> listOf("①","②","③","④","⑤","⑥","⑦","⑧","⑨","⑩",
-                    "⑪","⑫","⑬","⑭","⑮","⑯","⑰","⑱","⑲","⑳")[p.index - 1]
-                else -> p.index.toString()
-            }
-            drawContext.canvas.nativeCanvas.apply {
-                val paint = android.graphics.Paint().apply {
-                    color = android.graphics.Color.BLACK
-                    textSize = 28f
-                    textAlign = android.graphics.Paint.Align.CENTER
-                    isAntiAlias = true
-                    isFakeBoldText = true
-                }
-                drawText(label, cx, cy + 10f, paint)
-            }
-        }
-    }
-}
-
-@Composable
-private fun InspectorPanel(
-    state: SceneWorkbenchState,
+private fun PointPanel(
+    state: SceneWorkbenchUiState,
     viewModel: SceneWorkbenchViewModel,
-    modifier: Modifier = Modifier
 ) {
-    val doc = state.document
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("检查器", color = Color.White, fontWeight = FontWeight.Bold)
-
-        // Match policy (global for scene)
-        Text("触发门控", color = Color(0xFFB0BEC5), fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(
-                MatchPolicyKind.ALL to "全部",
-                MatchPolicyKind.ANY to "任一",
-                MatchPolicyKind.AT_LEAST_K to "至少K"
-            ).forEach { (kind, label) ->
+    Text("点击坐标（${state.canvas.points.size}）· 按编号顺序执行",
+        fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+    if (state.canvas.points.isEmpty()) {
+        Text(
+            if (state.canvas.hasBackground())
+                "尚未拾取坐标。点上方「拾取坐标」后，在画布上拖动编号圆点定位。" +
+                    "旧版脚本的单落点在画布上以「旧」标记显示，可直接拖动。"
+            else "请先抓取画布底图。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+    state.canvas.points.forEachIndexed { i, p ->
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .border(
+                    1.dp,
+                    if (state.selectedPoint == i) MaterialTheme.colorScheme.primary else Color.Transparent,
+                )
+                .padding(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 FilterChip(
-                    selected = doc.matchPolicy.kind == kind,
-                    onClick = {
-                        viewModel.setMatchPolicy(doc.matchPolicy.copy(kind = kind))
-                    },
-                    label = { Text(label, fontSize = 12.sp) }
+                    selected = state.selectedPoint == i,
+                    onClick = { viewModel.selectPoint(i) },
+                    label = { Text(p.label.ifBlank { SceneCanvas.circledOrdinal(p.displayOrdinal(i)) }) },
                 )
+                Text("(${fmt(p.x)}, ${fmt(p.y)})%", style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = {
+                    viewModel.updatePoint(i) { it.copy(useAbsolute = !it.useAbsolute) }
+                }) {
+                    Text(if (p.useAbsolute) "绝对兜底" else "锚定相对")
+                }
+                TextButton(onClick = { viewModel.removePoint(i) }) { Text("删") }
             }
-        }
-        if (doc.matchPolicy.kind == MatchPolicyKind.AT_LEAST_K) {
-            var kText by remember(doc.matchPolicy.k) { mutableStateOf(doc.matchPolicy.k.toString()) }
-            OutlinedTextField(
-                value = kText,
-                onValueChange = {
-                    kText = it
-                    it.toIntOrNull()?.let { v ->
-                        viewModel.setMatchPolicy(doc.matchPolicy.copy(k = v.coerceAtLeast(1)))
-                    }
-                },
-                label = { Text("K") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                PointGesture.entries.forEach { g ->
+                    FilterChip(
+                        selected = p.gesture == g,
+                        onClick = { viewModel.updatePoint(i) { it.copy(gesture = g) } },
+                        label = { Text(gestureLabel(g)) },
+                    )
+                }
+            }
+            Text("间隔 ${p.waitMs}ms", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Slider(
+                value = p.waitMs.coerceAtMost(2000).toFloat(),
+                valueRange = 0f..2000f,
+                onValueChange = { ms -> viewModel.updatePoint(i) { it.copy(waitMs = ms.toLong()) } },
             )
-        }
-
-        Divider(color = Color(0xFF2A2A35))
-
-        // Selected pointer(s)
-        val selPointers = doc.pointers.filter { it.id in state.selectedPointerIds }
-        if (selPointers.isNotEmpty()) {
-            Text("指针 ${selPointers.joinToString { "①".let { _ -> it.index.toString() } }}", color = Color.White)
-            selPointers.forEach { p ->
-                Text("坐标 (${p.x.roundToInt()}, ${p.y.roundToInt()})", color = Color(0xFF90A4AE), fontSize = 12.sp)
-                Text("点击范围 r=${p.range.radiusPx.roundToInt()}px", color = Color(0xFF90A4AE), fontSize = 12.sp)
-                Slider(
-                    value = p.range.radiusPx,
-                    onValueChange = { viewModel.setPointerRange(p.id, p.range.copy(radiusPx = it)) },
-                    valueRange = 8f..120f
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = p.fireMode == FireMode.SIMULTANEOUS,
-                        onClick = { viewModel.setPointerFireMode(p.id, FireMode.SIMULTANEOUS) },
-                        label = { Text("同时", fontSize = 12.sp) }
-                    )
-                    FilterChip(
-                        selected = p.fireMode == FireMode.INDEPENDENT,
-                        onClick = { viewModel.setPointerFireMode(p.id, FireMode.INDEPENDENT) },
-                        label = { Text("独立", fontSize = 12.sp) }
-                    )
-                }
-                Text("动作: ${p.actions.joinToString { it.type }}", color = Color(0xFF80CBC4), fontSize = 12.sp)
-            }
-            TextButton(onClick = { viewModel.deletePointers(state.selectedPointerIds) }) {
-                Text("删除选中指针", color = Color(0xFFEF5350))
-            }
-        }
-
-        // Selected feature(s)
-        val selFeatures = doc.features.filter { it.id in state.selectedFeatureIds }
-        if (selFeatures.isNotEmpty()) {
-            Text("特征框 (${selFeatures.size})", color = Color.White)
-            selFeatures.forEach { f ->
-                Text(f.label.ifEmpty { f.id.take(8) }, color = Color(0xFF90A4AE), fontSize = 12.sp)
-                Text("阈值 ${(f.threshold * 100).roundToInt()}%", color = Color(0xFF90A4AE), fontSize = 12.sp)
-                val live = state.liveMatches[f.id]
-                if (live != null) {
-                    Text(
-                        if (live.pass) "实时: 命中 ${(live.score * 100).roundToInt()}%"
-                        else "实时: 未命中 ${(live.score * 100).roundToInt()}%",
-                        color = if (live.pass) Color(0xFF66BB6A) else Color(0xFFEF5350),
-                        fontSize = 13.sp
-                    )
-                }
-                Slider(
-                    value = f.threshold,
-                    onValueChange = { viewModel.setFeatureThreshold(f.id, it) },
-                    valueRange = 0.1f..0.99f
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(
-                        AiDescriptorKind.POINT to "点",
-                        AiDescriptorKind.LINE to "线",
-                        AiDescriptorKind.PLANE to "面"
-                    ).forEach { (kind, label) ->
-                        FilterChip(
-                            selected = f.aiDescriptor.kind == kind,
-                            onClick = { viewModel.setFeatureAiKind(f.id, kind) },
-                            label = { Text(label, fontSize = 11.sp) }
-                        )
-                    }
-                }
-                // Auxiliary signals (explicitly secondary)
-                Text("辅助信号 (非主路径)", color = Color(0xFF616161), fontSize = 11.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    FilterChip(
-                        selected = f.aiDescriptor.kind == AiDescriptorKind.AUX_TEMPLATE,
-                        onClick = { viewModel.setFeatureAiKind(f.id, AiDescriptorKind.AUX_TEMPLATE) },
-                        label = { Text("模板", fontSize = 11.sp) }
-                    )
-                    FilterChip(
-                        selected = f.aiDescriptor.kind == AiDescriptorKind.AUX_OCR,
-                        onClick = { viewModel.setFeatureAiKind(f.id, AiDescriptorKind.AUX_OCR) },
-                        label = { Text("OCR", fontSize = 11.sp) }
-                    )
-                }
-            }
-            TextButton(onClick = { viewModel.deleteFeatures(state.selectedFeatureIds) }) {
-                Text("删除选中特征", color = Color(0xFFEF5350))
-            }
-        }
-
-        if (selPointers.isEmpty() && selFeatures.isEmpty()) {
             Text(
-                "点选画布上的指针或特征框进行编辑。\n长按画布添加指针。\n拖动阈值滑条可实时看到命中反馈。",
-                color = Color(0xFF78909C),
-                fontSize = 13.sp
+                "点击范围 ${p.touchRadiusPx}px${if (p.touchRadiusPx == 0) "（精确点）" else "（半径内随机）"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Button(
-                onClick = {
-                    val w = doc.canvasWidthPx * 0.25f
-                    val h = doc.canvasHeightPx * 0.12f
-                    val cx = doc.canvasWidthPx / 2f
-                    val cy = doc.canvasHeightPx / 2f
-                    viewModel.addFeatureBox(RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2))
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF37474F))
-            ) { Text("添加特征框") }
+            Slider(
+                value = p.touchRadiusPx.coerceAtMost(40).toFloat(),
+                valueRange = 0f..40f,
+                onValueChange = { r -> viewModel.updatePoint(i) { it.copy(touchRadiusPx = r.toInt()) } },
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(
+                    checked = p.startAfter == -2,
+                    onCheckedChange = { on ->
+                        viewModel.updatePoint(i) { it.copy(startAfter = if (on) -2 else -1) }
+                    },
+                )
+                Text("与同组点位同时执行", style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface)
+            }
+            if (p.gesture == PointGesture.SWIPE) {
+                Text("滑动终点 (${fmt(p.x2)}, ${fmt(p.y2)})% · 在画布上拖动另设",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
+    Text(
+        "执行顺序：按编号依次点击，每步之间等待设定的间隔。",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
 }
+
+// ---------------------------------------------------------------------------
+// 整图门面板（tab==2）：开关 + 阈值 + 预览 NCC 实测值（#7）。
+// ---------------------------------------------------------------------------
+@Composable
+private fun GlobalVerifyPanel(
+    state: SceneWorkbenchUiState,
+    viewModel: SceneWorkbenchViewModel,
+) {
+    val status = sceneStatusColors()
+    Text("整图基线校验（NCC）", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+    Text(
+        "以当前画布作参照，画面不一致时不会动作。仅在相同界面、相同方向下有效。",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(
+            selected = state.globalMethod == GlobalVerifyMethod.NCC,
+            onClick = { viewModel.setGlobalMethod(GlobalVerifyMethod.NCC) },
+            label = { Text("开（NCC）") },
+        )
+        FilterChip(
+            selected = state.globalMethod == GlobalVerifyMethod.OFF,
+            onClick = { viewModel.setGlobalMethod(GlobalVerifyMethod.OFF) },
+            label = { Text("关（OFF）") },
+        )
+    }
+    Text("阈值 ${state.globalSimilarity}%（保守初值 ${dev.nymph.auto.core.model.Script.DEFAULT_GLOBAL_VERIFY_SIMILARITY}）",
+        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Slider(
+        value = state.globalSimilarity.toFloat(),
+        valueRange = 1f..100f,
+        onValueChange = { viewModel.setGlobalSimilarity(it.toInt()) },
+    )
+    // #7：整图门预览校验实测值 + stale 语义（颜色只是冗余编码，数值/文字为主）。
+    if (state.liveEnabled && state.globalMethod == GlobalVerifyMethod.NCC) {
+        val g = state.liveGlobalScorePct
+        val passed = g != null && g >= state.globalSimilarity
+        Text(
+            buildString {
+                append("预览校验 · 整图 NCC ")
+                if (g == null) append("待测帧") else append("实测 ${g}% / 阈值 ${state.globalSimilarity}% ")
+                if (g != null) append(if (state.liveStale) "⏳重算中" else if (passed) "✓" else "✕")
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = when {
+                g == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                state.liveStale -> status.warning
+                passed -> status.success
+                else -> status.error
+            },
+        )
+    }
+    Text(
+        "阈值越高越严格：画面稍有不同就不会动作。建议先用默认值试跑，再按实际效果调整。",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+}
+
+/** 点位手势的中文短标签（UI 直接渲染）。 */
+private fun gestureLabel(g: PointGesture): String = when (g) {
+    PointGesture.TAP -> "轻击"
+    PointGesture.MULTI_TAP -> "双击"
+    PointGesture.LONG_PRESS -> "长按"
+    PointGesture.SWIPE -> "滑动"
+}
+
+/** 百分比坐标短格式（UI 直接渲染）。 */
+private fun fmt(v: Double): String =
+    if (v == v.toLong().toDouble()) v.toLong().toString() else String.format("%.1f", v)

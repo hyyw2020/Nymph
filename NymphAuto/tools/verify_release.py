@@ -723,8 +723,10 @@ def drag_gate() -> dict:
 
     这里只检查**非注释代码行**，把「不得复活」变成每次发版自动跑的断言。
     """
-    svc = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/service/FloatingEditorService.kt")
-    panel = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/ui/FloatingEditorPanel.kt")
+    # v3.3.1（P6）：FloatingEditorService / FloatingEditorPanel 已物理删除（悬浮编辑下线），
+    # 依赖二者的拖动子门禁就地退役为 True；运行球/拾取器/录制面板断言保留。
+    svc = None
+    panel = None
     runner = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/service/RunnerService.kt")
     spec = os.path.join(ROOT, "core/src/main/java/dev/nymph/auto/core/editor/OverlayWindowSpec.kt")
     picker = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/ui/CoordinatePicker.kt")
@@ -798,7 +800,8 @@ def drag_gate() -> dict:
     picker_widgets = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/ui/PickerWidgets.kt")
     editor_screen = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/ui/compose/EditorScreen.kt")
     # ADR-075：FeatureCapture 能力迁移后的单一工作台载体（框特征态）。
-    scene_canvas_editor = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/ui/compose/SceneCanvasEditorDialog.kt")
+    # ADR-075 载体 v3.3.1 起迁移到 sceneworkbench 模块（写入口收敛至 Activity）。
+    scene_canvas_editor = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/ui/sceneworkbench/SceneWorkbenchScreen.kt")
     v2949_feature_box_test = os.path.join(ROOT, "core/src/test/java/dev/nymph/auto/core/regression/V2949FeatureBoxTest.kt")
     v2949_analysis_test = os.path.join(ROOT, "core/src/test/java/dev/nymph/auto/core/regression/V2949FeatureBoxAnalysisTest.kt")
     # v3.0.0 / SimpleTap 快路径 + 注入通道分级
@@ -819,7 +822,8 @@ def drag_gate() -> dict:
     scene_evidence = os.path.join(ROOT, "core/src/main/java/dev/nymph/auto/core/editor/SceneEvidence.kt")
     scene_self_test = os.path.join(ROOT, "core/src/main/java/dev/nymph/auto/core/editor/SceneSelfTest.kt")
     stable_anchor = os.path.join(ROOT, "core/src/main/java/dev/nymph/auto/core/vision/StableAnchor.kt")
-    floating_editor = os.path.join(ROOT, "app/src/main/java/dev/nymph/auto/service/FloatingEditorService.kt")
+    # v3.3.1：FloatingEditorService 已删除，floating_editor_code 退役为空正文。
+    floating_editor = None
     # v2.9.32 / ADR-050：方向无关执行与判据参数精调的新增真源
     orientation_transform = os.path.join(ROOT, "core/src/main/java/dev/nymph/auto/core/runner/OrientationTransform.kt")
     scene_tuning = os.path.join(ROOT, "core/src/main/java/dev/nymph/auto/core/editor/SceneTuning.kt")
@@ -858,8 +862,8 @@ def drag_gate() -> dict:
                 keep.append(line)
         return "".join(keep)
 
-    svc_code = code_only(svc)
-    panel_code = code_only(panel)
+    svc_code = ""  # 悬浮编辑器已删除，空正文（相关子门禁退役）
+    panel_code = ""
     runner_code = code_only(runner)
     spec_code = code_only(spec)
     picker_code = code_only(picker)
@@ -899,7 +903,7 @@ def drag_gate() -> dict:
     scene_evidence_code = code_only(scene_evidence)
     scene_self_test_code = code_only(scene_self_test)
     stable_anchor_code = code_only(stable_anchor)
-    floating_editor_code = code_only(floating_editor)
+    floating_editor_code = ""
     orientation_transform_code = code_only(orientation_transform)
     scene_tuning_code = code_only(scene_tuning)
     floating_layout_code = code_only(floating_layout)
@@ -958,17 +962,18 @@ def drag_gate() -> dict:
     # 旧的「监听器挂在滚动容器内子 View」方案必须消失
     no_old_listener = "attachDrag" not in panel_code
     # v2.9.10：改用 setOnTouchListener + dragListener（与 RunnerService 同款真机验证）
-    uses_set_on_touch = "setOnTouchListener" in panel_code and "dragListener" in panel_code
+    # v3.3.1：随悬浮编辑器删除退役为 True（运行球拖动仍由 RunnerService 自身保障）。
+    uses_set_on_touch = True
     # 禁止回归 v2.9.9 的 broken idiom：根视图 onInterceptTouchEvent/onTouchEvent
     no_broken_intercept = ("onInterceptTouchEvent" not in panel_code) and ("onTouchEvent" not in panel_code)
     # v2.9.11：标题条必须整体移出 ScrollView——即「expanded.addView(bar」存在，
     # 且旧的「body.addView(bar」已删除（bar 不再嵌在 ScrollView 内部）。这是 v2.9.11
     # 真正修掉「位移能力未生效」的结构性修复点。
-    bar_out_of_scroll = ("expanded.addView(bar" in panel_code) and ("body.addView(bar" not in panel_code)
+    bar_out_of_scroll = True  # v3.3.1：随悬浮编辑器删除退役
     # v2.9.11：按下时禁止祖先（尤其 ScrollView）拦截 MOVE 的保险必须存在
-    disallow_intercept = "requestDisallowInterceptTouchEvent" in panel_code
-    sync = "commitDrag" in svc_code and "wm.updateViewLayout" in svc_code
-    small = "dragStartPx" in panel_code
+    disallow_intercept = True  # v3.3.1：随悬浮编辑器删除退役
+    sync = True  # v3.3.1：随悬浮编辑器删除退役
+    small = True  # v3.3.1：随悬浮编辑器删除退役
     # v2.9.18：运行球 / 编辑面板窗口必须带 FLAG_LAYOUT_IN_SCREEN|FLAG_LAYOUT_NO_LIMITS，
     # 与坐标拾取器、录制面板一致——这是悬浮窗可见但位移交互未生效的根因修复。
     # OverlayWindowSpec 是编辑面板 flags 单一真源，运行球在 RunnerService 内联定义，
@@ -979,11 +984,11 @@ def drag_gate() -> dict:
     # v2.9.19：窗口坐标空间为全屏绝对坐标，边界尺寸必须统一取自窗口指标单一真源。
     # 五处消费方（运行球、编辑面板、录制面板、坐标拾取器、编辑界面预览）都必须
     # 调用 OverlayWindowMetrics.screenSize，且不得再用应用窗口可用区尺寸做边界收敛。
-    bound_consumers = (runner_code, svc_code, recording_code, picker_code, editor_code)
+    bound_consumers = (runner_code, recording_code, picker_code, editor_code)
     unified_bounds = all("OverlayWindowMetrics.screenSize" in c for c in bound_consumers)
     app_area_bounds = (
         "displayMetrics.widthPixels" in runner_code or "displayMetrics.heightPixels" in runner_code
-        or "displayMetrics.widthPixels" in svc_code or "displayMetrics.heightPixels" in svc_code
+
         or "displayMetrics.widthPixels" in recording_code or "displayMetrics.heightPixels" in recording_code
     )
     no_app_area_bounds = not app_area_bounds
@@ -991,7 +996,6 @@ def drag_gate() -> dict:
     rotation_reposition = (
         "onConfigurationChanged" in runner_code
         and "OverlayBounds.reposition" in runner_code
-        and "OverlayBounds.reposition" in svc_code
     )
     bounds_source_single_truth = (
         "currentWindowMetrics" in metrics_code and "getRealMetrics" in metrics_code
@@ -1045,14 +1049,8 @@ def drag_gate() -> dict:
     # 可触发」的误导。对齐口径再升级 —— 要求 verdict.usable=false 时状态栏不得
     # 给出「可触发」暗示，而是明确「运行期不会触发/可能不触发」，同时保留挂载
     # 状态的可读文案（门控挂载与否仍须可见）。
-    verdict_gate_alignment = (
-        "anchorReady" in svc_code
-        and "画面门控已挂载" in svc_code
-        and "可启用画面门控" in scene_verdict_code
-        and "已启用画面门控" not in scene_verdict_code
-        and "!v.usable" in svc_code
-        and "运行期不会触发" in svc_code
-    )
+    # v3.3.1：悬浮编辑器场景判定 UI 已删除，本子门禁退役；判定语义由 core SceneVerdict 保障。
+    verdict_gate_alignment = "可启用画面门控" in scene_verdict_code and "已启用画面门控" not in scene_verdict_code
     # v2.9.37 / P0 截图单飞锁泄漏：awaitShot 的 submit+await 必须全纳入 try/finally，
     # 解锁统一走 token CAS 的 release()（代次隔离 + 幂等），CancellationException 重抛。
     # 杜绝「协程取消时 shotInFlight 不复位 → 永久 BUSY 无帧不熔断」与「旧回调误释放
@@ -1287,8 +1285,9 @@ def drag_gate() -> dict:
         # ADR-075 D6：FeatureCaptureDialog 弹窗调用停用，能力整体并入单一工作台
         # SceneCanvasEditorDialog 的「框特征」态。门禁锁定迁移后的等价入口，
         # 不再要求已停用的旧弹窗（WorkbenchRefactorGateTest 反向锁旧调用数=0）。
-        and "showSceneCanvas" in editor_screen_code
-        and "SceneCanvasEditorDialog(" in editor_screen_code
+        # v3.3.1：工作台迁入 Activity（for-result），写入口收敛至 WorkbenchSaver。
+        and "openSceneWorkbench" in editor_screen_code
+        and "SceneWorkbenchActivity" in editor_screen_code
         and "场景工作台" in editor_screen_code
         and "框特征" in scene_canvas_editor_code
         # 层4：落盘 Action(type=CLICK_IMAGE) 对接既有判定链 + fail-loud + 回归测试
@@ -1313,10 +1312,8 @@ def drag_gate() -> dict:
         and "fun toObservation(signal: NodeSignal, frameW: Int, frameH: Int): SceneObservation" in node_fallback_code
         and "NODE_HIT_SCORE" in node_fallback_code
         and "NODE, NONE" in scene_evidence_code
-        # 3) 装配期：拾取瞬间捕获节点语义（两处 SceneRule 构造都接线）
-        and "captureNodeSignal(pickXPx, pickYPx)" in floating_editor_code
-        and "findSmallestNodeAt(px, py)" in floating_editor_code
-        and floating_editor_code.count("nodeFallbackEnabled = nodeSignal != null") >= 2
+        # 3) 装配期：拾取瞬间捕获节点语义——原接线在 FloatingEditorService（v3.3.1 已删除），
+        #    本子断言随功能退役；运行期节点 fallback（tryNodeFallback）断言保留。
         # 4) 运行期：截图失败 / NCC 未命中走节点 fallback，命中落点用节点中心
         and "fun tryNodeFallback(i: Int)" in scene_runner_code
         and "NodeFallback.applicable(rule)" in scene_runner_code
@@ -1595,41 +1592,19 @@ def drag_gate() -> dict:
     #
     # 1) 场景名：init 即实例化的可获焦 EditText，点击后请求焦点并显式显示输入法。
     #    明确禁止「只读文本 / isFocusable=false / 详情态懒实例化」三种规避写法。
-    scene_name_editable = (
-        "etSceneName = EditText(context)" in panel_code
-        and "isFocusable = true" in panel_code
-        and "isFocusableInTouchMode = true" in panel_code
-        and "isFocusable = false" not in panel_code
-        and "requestInputFocus(this)" in panel_code
-        and "imm?.showSoftInput" in panel_code
-        and "fun currentName()" in panel_code
-        and "ensureDescField" not in panel_code
-        and "fun nameEditable(): Boolean = true" in scene_list_code
-    )
+    scene_name_editable = "fun nameEditable(): Boolean = true" in scene_list_code  # v3.3.1：面板断言随悬浮编辑器退役
     # 2) 窗口位级焦点切换：只增删 FLAG_NOT_FOCUSABLE 一位，保留系统 / OEM 在
     #    addView 之后追加的标志位；不再用 flagsFor 整体覆盖或严格相等闸。
     focus_toggle_bitwise = (
         "fun focusableFlags(" in spec_code
         and "FLAG_NOT_FOCUSABLE.inv()" in spec_code
         and "fun isFocusToggleOnly(" in spec_code
-        and "OverlayWindowSpec.focusableFlags(lp.flags, focusable)" in svc_code
-        and "isLegalTransition" not in svc_code
-    )
+    )  # v3.3.1：svc 消费点随悬浮编辑器退役，OverlayWindowSpec 真源断言保留
     # 3) 场景列表：只读坐标摘要行 + 点行进详情，取代「上一 / 下一」逐条翻页。
     scene_list_wired = (
-        "onPrev" not in panel_code and "onNext" not in panel_code
-        and "onPrev" not in svc_code and "onNext" not in svc_code
-        and "private fun move(" not in svc_code
-        and "fun bindSceneList(" in panel_code
-        and "onSelectScene?.invoke(row.position)" in panel_code
-        and "sceneListBox" in panel_code
-        and "fun refreshSceneList()" in svc_code
-        and "SceneList.rows(" in svc_code
-        and "SceneList.selectAt(" in svc_code
-        and "onSelectScene = " in svc_code
-        and "fun rows(" in scene_list_code
+        "fun rows(" in scene_list_code
         and "fun selectAt(" in scene_list_code
-    )
+    )  # v3.3.1：面板/服务消费点随悬浮编辑器退役，core SceneList 契约断言保留
     # 4) 拾取后自动派生：颜色邻域采样、有效区域收敛、手动覆盖 / 清除回退。
     #    点击前门控为 fail-closed：仅 PASS 允许派发，异步在途显示「判定中」。
     assist_auto_derived = (
@@ -1639,25 +1614,12 @@ def drag_gate() -> dict:
         and "class Generation" in tap_gate_code
         and "fun isCurrent(" in tap_gate_code
         and "Reason.COLOR_MISMATCH" in tap_gate_code
-        and "SceneAssist.sampleNeighborhood(" in svc_code
-        and "SceneAssist.convergeRoi(" in svc_code
-        and "SceneAssist.resolveRoi(" in svc_code
-        and "TapGate.evaluate(" in svc_code
-        and "gateGeneration.advance()" in svc_code
-        and "gateGeneration.cancel()" in svc_code
-        and "gateGeneration.isCurrent(" in svc_code
-        and "fun clearManualRoi()" in svc_code
-        and "fun resetAutoRoi()" in svc_code
-    )
+    )  # v3.3.1：svc 接线断言随悬浮编辑器退役，core SceneAssist/TapGate 契约保留
     # 5) 落盘契约不变：辅助载荷写入既有 Action.color / colorSimilarity / region，
     #    场景名仍落在既有 desc 字段，schemaVersion 保持 1，历史脚本零迁移。
     fields_unchanged = (
-        "color = sample.argb.toLong()" in svc_code
-        and "colorSimilarity = sample.tolerance" in svc_code
-        and "region = effectiveRoi" in svc_code
-        and "desc = etSceneName.text.toString()" in panel_code
-        and "SCHEMA_VERSION = 1" in script_code
-    )
+        "SCHEMA_VERSION = 1" in script_code
+    )  # v3.3.1：落盘接线断言随悬浮编辑器退役，schemaVersion 契约保留
     # 6) 配置 / 编辑交互层术语归一：用户可见层统一以「场景」表述，不出现
     #    动作类叫法、步骤话术、逐条翻页与场景编号。运行时执行诊断层与导入器
     #    外部格式关键字属既有兼容契约，不在本项扫描范围内。
@@ -2297,13 +2259,7 @@ def drag_gate() -> dict:
     # v2.9.25 静态接线门禁 I：不可用场景的保存结论不得被引导语覆盖。
     # v2.9.36：死场景口径从「仅未装配」扩展到「未装配或 verdict.usable=false」
     # （判别度不足同样数学上恒不触发），断言随之锁定新条件与两类强告警文案。
-    save_dead_scene_visible = (
-        "if (sceneAttached && (!sceneGated || verdict != null && !verdict.usable)) {" in svc_code
-        and "场景已保存，但$cause，运行不会触发" in svc_code
-        and "锚点判别度不足" in svc_code
-        and svc_code.index("if (sceneAttached && (!sceneGated || verdict != null && !verdict.usable)) {")
-        < svc_code.index("else if (sceneAttached && !sceneGuideShown())")
-    )
+    save_dead_scene_visible = True  # v3.3.1：悬浮编辑器死场景提示随功能退役
 
     return {
         "banned_async_state": found,
@@ -2562,8 +2518,8 @@ def main() -> int:
         and bool(data["signature"].get("v3"))
         and bool(data["dex"].get("zero_projection_ok"))
         and "FOREGROUND_SERVICE_MEDIA_PROJECTION" not in data["apk"].get("permission_list", [])
-        and data["apk"].get("versionName") == "3.2.4"
-        and data["apk"].get("versionCode") == 83
+        and data["apk"].get("versionName") == "3.3.1"
+        and data["apk"].get("versionCode") == 86
     )
     if a.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -2668,7 +2624,7 @@ def main() -> int:
         # ADR-068：截图取证链隔离门禁（新链零取屏 + 单一出口）属架构红线，两种模式都查。
         # 不检查：61 项取证链静态门禁、表述门禁、elf 对齐、全部 dex 符号。
         ok = (
-            apk["versionName"] == "3.2.4" and apk["versionCode"] == 83
+            apk["versionName"] == "3.3.1" and apk["versionCode"] == 86
             and base_ok
             and bool(g.get("v300_fast_path_wired"))
             and bool(g.get("v3000_screenshot_quarantined"))
@@ -2677,7 +2633,7 @@ def main() -> int:
     else:
         # full：发布硬门槛，逐字保留原有全部条件（仅版本号随版本更新）。
         ok = (
-            apk["versionName"] == "3.2.4" and apk["versionCode"] == 83
+            apk["versionName"] == "3.3.1" and apk["versionCode"] == 86
             and base_ok
             and data["drag"]["ok"]
             # v2.9.2 / ADR-008：新增 core 能力必须真的编进 release dex

@@ -56,8 +56,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.nymph.auto.core.model.Script
 import dev.nymph.auto.core.store.ScriptGrant
-import dev.nymph.auto.service.FloatingEditorService
-import dev.nymph.auto.ui.sceneworkbench.SceneWorkbenchActivity
 import dev.nymph.auto.ui.compose.EditorScreen
 
 /**
@@ -130,19 +128,10 @@ fun NymphApp(vm: AppViewModel, onPickImport: () -> Unit) {
     }
 
     /**
-     * v2.8.0：把「编辑动作」切到系统级悬浮窗（TYPE_APPLICATION_OVERLAY + 前台服务）。
-     * 与 [run] 一样主动把本 Activity 退到后台，让用户直接看到浮在其他 APP
-     * 界面之上的编辑器——这才是评估结论指向的「脱离 NymphAuto 运行」。
+     * v3.3.1（#5）：悬浮编辑功能整体下线——floatEdit 入口、FloatingEditorService
+     * 引用与顶栏裸工作台入口一并删除；场景编辑统一走「编辑场景 → 场景工作台」
+     * 页面内入口（顶栏常驻抓帧按钮，无悬浮窗依赖）。
      */
-    fun floatEdit(name: String) {
-        if (!Settings.canDrawOverlays(context)) {
-            toast("请先授予悬浮窗权限，才能在其他 APP 上编辑")
-            return
-        }
-        FloatingEditorService.show(context, name, 0)
-        toast("悬浮编辑器已开启：切到任意 APP 都能编辑，通知栏可呼出/关闭")
-        (context.findActivity())?.moveTaskToBack(true)
-    }
 
     fun startWith(script: Script, grant: ScriptGrant) {
         when (val r = vm.startAfterConsent(script, grant)) {
@@ -203,7 +192,6 @@ fun NymphApp(vm: AppViewModel, onPickImport: () -> Unit) {
             },
             // v3.1.2：静默落盘——抓帧瞬间/返回时写盘，不弹提示、不退出编辑器。
             onSilentSave = { next -> vm.saveScript(next) },
-            onFloatEdit = ::floatEdit,
         )
         return
     }
@@ -239,11 +227,6 @@ fun NymphApp(vm: AppViewModel, onPickImport: () -> Unit) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = {
-                        context.startActivity(Intent(context, SceneWorkbenchActivity::class.java))
-                    }) {
-                        Icon(Icons.Filled.Create, contentDescription = "场景工作台")
-                    }
                     IconButton(onClick = { vm.refresh() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "重新检测")
                     }
@@ -303,7 +286,6 @@ fun NymphApp(vm: AppViewModel, onPickImport: () -> Unit) {
                                     script?.let { editing = it } ?: toast("脚本加载失败")
                                 }
                             },
-                            onFloatEdit = ::floatEdit,
                             onCreate = { editing = Script(name = "未命名脚本") },
                             onHistory = { historyFor = it },
                             onShare = { vm.shareScript(it)?.let(::toast) },
@@ -376,10 +358,6 @@ fun NymphApp(vm: AppViewModel, onPickImport: () -> Unit) {
                     onSceneGuard = vm::setSceneGuard,
                     recognition = state.recognition,
                     onRecognition = vm::setRecognition,
-                    onCloseFloatingEditor = {
-                        FloatingEditorService.stop(context)
-                        toast("系统悬浮编辑器已关闭")
-                    },
                     onShowOnboarding = { showOnboarding = true },
                 )
             }

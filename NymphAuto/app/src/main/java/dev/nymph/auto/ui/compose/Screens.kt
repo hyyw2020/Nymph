@@ -75,7 +75,7 @@ fun ScriptsScreen(
     onQuery: (String) -> Unit,
     onRun: (String) -> Unit,
     onEdit: (String) -> Unit,
-    onFloatEdit: (String) -> Unit = {},
+    // v3.3.1（#5）：onFloatEdit 参数随悬浮编辑功能整体删除。
     onHistory: (String) -> Unit = {},
     onCreate: () -> Unit,
     onShare: (String) -> Unit,
@@ -264,7 +264,6 @@ fun ScriptsScreen(
                             item = item,
                             onRun = { onRun(item.name) },
                             onEdit = { onEdit(item.name) },
-                            onFloatEdit = { onFloatEdit(item.name) },
                             onHistory = { onHistory(item.name) },
                             onShare = { onShare(item.name) },
                             onDelete = { onDelete(item.name) },
@@ -654,7 +653,7 @@ fun SettingsScreen(
     onSceneGuard: (Boolean) -> Unit = {},
     recognition: RecognitionTuning = RecognitionTuning(),
     onRecognition: (RecognitionTuning) -> Unit = {},
-    onCloseFloatingEditor: () -> Unit = {},
+    // v3.3.1（#5）：onCloseFloatingEditor 参数随悬浮编辑功能整体删除。
     onShowOnboarding: () -> Unit = {},
 ) {
     val visual = state.visual
@@ -801,17 +800,8 @@ fun SettingsScreen(
                 onChecked = { onRecognition(recognition.copy(motionPrediction = it, narrowRoi = it)) },
             )
         }
-        // v2.8.0：系统级悬浮动作编辑器——脱离本 APP 浮在其他 APK 上编辑场景，
-        // 通知栏呼出/收起/关闭，折叠成 40dp 小球不遮挡。
-        InfoRow(
-            icon = Icons.Filled.Edit,
-            title = "系统悬浮场景编辑器",
-            subtitle = "脚本菜单「悬浮编辑」或编辑器「悬浮」开启；切后台仍显示",
-            tone = Tone.NEUTRAL,
-            statusText = "v2.8.0",
-            actionText = "关闭浮窗",
-            onAction = onCloseFloatingEditor,
-        )
+        // v3.3.1（#5）：系统悬浮场景编辑器已下线，设置项随功能一并删除。
+        // 场景编辑统一走「编辑场景 → 场景工作台」页面内入口。
 
         SectionTitle("能力与环境")
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

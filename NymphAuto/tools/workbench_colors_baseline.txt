@@ -1,0 +1,2 @@
+# 场景工作台硬编码状态色 baseline（tools/check_workbench_colors.py 例外清单）。
+# 目标收敛：条目随整改清空。空清单 = 模块内零字面量（P6 收紧后的目标态）。

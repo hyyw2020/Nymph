@@ -5,6 +5,8 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -100,14 +102,50 @@ private val NymphShapes = Shapes(
     extraLarge = Ds.RadiusLg,
 )
 
+/**
+ * 场景工作台状态色系统（#2）：颜色只作冗余编码，任何状态必须同时有
+ * 文字、数值或线型承载，禁止消费方硬编码色值字面量。
+ * 全部取自 core 唯一真源 [NymphDesignTokens]，对比度由
+ * `WorkbenchStatusColorsTest` 以 WCAG 相对亮度公式锁死（≥4.5:1）。
+ */
+data class SceneStatusColors(
+    /** 特征命中 / 校验通过 / 生效态。 */
+    val success: Color,
+    /** 特征未命中 / 校验失败 / 错误提示。 */
+    val error: Color,
+    /** 阈值临界 / stale 分数 / 需注意。 */
+    val warning: Color,
+    /** 未参与判定的候选框（细虚线）。 */
+    val candidate: Color,
+    /** 画布内文字（特征标签、分数）。 */
+    val onCanvas: Color,
+)
+
+/** 唯一真源映射（本文件是模块内唯一允许出现色值字面量映射的位置）。 */
+private val WorkbenchStatusColors = SceneStatusColors(
+    success = c(T.ACCENT),          // 0xFF10B981 翡翠绿（语义：生效/命中）
+    error = c(T.DANGER),            // 0xFFF87171 暖红（语义：未命中/失败）
+    warning = c(T.WARNING),         // 0xFFFBBF24 琥珀（语义：临界/过期）
+    candidate = c(T.TEXT_ON_SURFACE_DIM), // 0xFF9FB0C0 灰蓝（语义：候选/未判定）
+    onCanvas = c(T.TEXT_PRIMARY),   // 0xFFE6EDF3 近白（画布文字）
+)
+
+val LocalSceneStatusColors = staticCompositionLocalOf { WorkbenchStatusColors }
+
+/** 工作台取语义状态色的唯一入口。 */
+@Composable
+fun sceneStatusColors(): SceneStatusColors = LocalSceneStatusColors.current
+
 @Composable
 fun NymphTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = NymphColors,
-        typography = NymphTypography,
-        shapes = NymphShapes,
-        content = content,
-    )
+    CompositionLocalProvider(LocalSceneStatusColors provides WorkbenchStatusColors) {
+        MaterialTheme(
+            colorScheme = NymphColors,
+            typography = NymphTypography,
+            shapes = NymphShapes,
+            content = content,
+        )
+    }
 }
 
 /** 等宽字体：日志与诊断信息用，避免数字跳动。 */

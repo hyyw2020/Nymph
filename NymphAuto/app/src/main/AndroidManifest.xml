@@ -131,20 +131,10 @@
         </service>
 
         <!--
-          系统级悬浮动作编辑器（v2.8.0，前台服务 specialUse）。
-          用 TYPE_APPLICATION_OVERLAY 让「编辑动作」脱离 MainActivity，
-          可在其他 APP 界面之上显示、切后台仍存在、通知栏可随时呼出。
-          零新增权限（复用 SYSTEM_ALERT_WINDOW）、零 MediaProjection、
-          FLAG_NOT_TOUCH_MODAL 只消费自身区域触摸，不打断底层 APP。
+          v3.3.1（#5）：系统级悬浮动作编辑器服务已删除——悬浮编辑功能下线，
+          场景编辑统一走「编辑场景 → 场景工作台」页面内入口。
+          SYSTEM_ALERT_WINDOW 权限保留：RecordingService / VisualizerLayer 仍消费。
         -->
-        <service
-            android:name=".service.FloatingEditorService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="系统级悬浮动作编辑器（TYPE_APPLICATION_OVERLAY 跨应用编辑脚本动作，零 MediaProjection，不消费面板外触摸）" />
-        </service>
 
         <!-- 脚本输入法：中文/特殊符号输入、全按键支持（增强通道，非必需） -->
         <service

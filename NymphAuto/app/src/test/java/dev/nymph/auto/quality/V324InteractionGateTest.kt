@@ -91,16 +91,8 @@ class V324InteractionGateTest {
         assertTrue("派发前必须检查停止", s.contains("if (stopPredicate())"))
     }
 
-    @Test
-    fun `浮窗位置必须提交成功才写内部坐标`() {
-        val s = codeOnly("service/FloatingEditorService.kt")
-        assertTrue(
-            "拖动必须以 updateViewLayout 的成败决定是否提交",
-            s.contains("val moved = runCatching { wm.updateViewLayout(p, lp) }.isSuccess"),
-        )
-        assertTrue("失败分支必须回滚 lp", s.contains("if (!moved)"))
-        assertTrue("折叠/展开同样要判成败", s.contains("val resized = runCatching { wm.updateViewLayout(p, lp) }.isSuccess"))
-    }
+    // v3.3.1（#5）：FloatingEditorService 已物理删除，「浮窗位置提交成败」门禁随之退役；
+    // 悬浮窗布局语义仅存于 RecordingService / VisualizerLayer（录制与可视化层）。
 
     @Test
     fun `设置保存失败不得更新界面状态`() {

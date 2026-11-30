@@ -95,8 +95,8 @@ class RunnerService : Service() {
 
         /** 从终止位置继续（HALTED → RUNNING）。 */
         const val ACTION_RESUME = "dev.nymph.auto.action.RESUME"
-        /** ADR-075 裁决4：进入建档取景态——仅创建悬浮球并切相机模式，不加载脚本。 */
-        const val ACTION_ENTER_CAMERA = "dev.nymph.auto.action.ENTER_CAMERA"
+        // v3.3.1（#1/#5）：建档相机球（ACTION_ENTER_CAMERA）随悬浮取景链整体删除，
+        // 抓帧触发改为场景工作台页面内顶栏常驻按钮，与方向无关。
         const val EXTRA_SCRIPT_JSON = "script_json"
         const val EXTRA_SCRIPT_NAME = "script_name"
         const val PREFS = "nymphauto"
@@ -150,40 +150,8 @@ class RunnerService : Service() {
          */
         fun isRunning(): Boolean = liveInstance?.state?.let { it != State.IDLE } == true
 
-        /**
-         * ADR-075 裁决4 修复：建档取景态的抓帧回调无法随 Intent 跨 Binder 传递
-         * （lambda 是 Compose 侧闭包），故以进程内静态变量中转，仅内存、不进 Script。
-         */
-        @Volatile
-        private var pendingCameraCapture: (() -> Unit)? = null
-
-        /**
-         * ADR-075 裁决4 修复：进入工作台建档时主动拉起服务并切入相机取景态。
-         *
-         * 修复此前「服务未启动 → live() == null → 静默降级 → 相机球从不出现」的断链：
-         *  - 服务已在运行：直接置相机模式并绑定抓帧回调；
-         *  - 服务未运行：以 [ACTION_ENTER_CAMERA] 启动前台服务（不加载任何脚本），
-         *    由 [onStartCommand] 创建悬浮球后取用 [pendingCameraCapture] 完成置位。
-         *
-         * 全程不加载脚本、不触发 ACTION_START、不改变脚本运行状态。
-         */
-        fun enterCameraCapture(context: Context, onCapture: () -> Unit) {
-            pendingCameraCapture = onCapture
-            val svc = liveInstance
-            if (svc != null) {
-                svc.showCameraBall(onCapture)
-                return
-            }
-            val intent = Intent(context, RunnerService::class.java).setAction(ACTION_ENTER_CAMERA)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-            else context.startService(intent)
-        }
-
-        /** 退出建档取景态：清除中转回调并移除独立相机球，避免回调滞留。 */
-        fun exitCameraCapture() {
-            pendingCameraCapture = null
-            liveInstance?.hideCameraBall()
-        }
+        // v3.3.1（#1/#5）：enterCameraCapture / exitCameraCapture / pendingCameraCapture
+        // 随建档相机球删除；抓帧回调由 SceneCaptureManager 进程内承载，不依赖悬浮窗。
 
         /** 看门狗轮询间隔 / 判定卡死阈值。长 WAIT 与条件轮询会刷新心跳，不会误判终止。 */
         private const val WATCHDOG_TICK_MS = 5_000L
@@ -308,11 +276,8 @@ class RunnerService : Service() {
     private var ballParams: WindowManager.LayoutParams? = null
     private var panel: BallPanel? = null
     private var panelParams: WindowManager.LayoutParams? = null
-    // v3.1.1：建档相机球独立于运行球，二者进程内并存、互不引用。
-    private var cameraBall: dev.nymph.auto.ui.CameraBall? = null
-    private var cameraParams: WindowManager.LayoutParams? = null
-    /** v3.1.2：建档取景期间运行球是否被临时隐藏——退出建档时据此恢复，杜绝双球并存遮挡。 */
-    private var ballHiddenForCapture = false
+    // v3.3.1（#1/#5）：建档相机球（cameraBall/cameraParams/ballHiddenForCapture）已删除，
+    // 建档抓帧由场景工作台页面内按钮承载，运行球/面板不受影响。
     /** 紧凑面板自动收起任务（C 方案：展开后无操作超时收起）。 */
     private val panelAutoHide = Runnable { hidePanel() }
     /** 动作可视化层（v2.4.0）；默认关闭时全程为 null，零开销。 */
@@ -404,15 +369,8 @@ class RunnerService : Service() {
                 toast("已就绪：${parsed.name}，点悬浮球启停，长按展开面板")
             }
             ACTION_TOGGLE -> toggle()
-            // v3.1.1：建档取景专用入口——显示独立的相机球并绑定抓帧回调，
-            // 绝不加载脚本、不进入 toggle/start 链、不改变运行球状态。
-            // 悬浮窗权限缺失时 showCameraBall 内部 toast + 静默降级，绝不抛异常。
-            ACTION_ENTER_CAMERA -> {
-                showCameraBall(pendingCameraCapture)
-                RunLog.i("Runner", "建档相机球已就绪：点球抓帧")
-                // 不提前 return：必须 fall-through 到末尾 refreshForeground() 完成
-                // startForeground，否则 startForegroundService 启动后 5s 内未挂前台会崩溃。
-            }
+            // v3.3.1（#1/#5）：ACTION_ENTER_CAMERA 分支随建档相机球删除。
+
             // v2.9.30：通知栏三键之一。归还是「立刻不占读屏」，因此不经过
             // toggle 的暂停语义（暂停仍持有通道，只是不派发动作）。
             ACTION_HANDOVER -> {
@@ -1043,114 +1001,7 @@ class RunnerService : Service() {
         p.postDelayed(panelAutoHide, 4_000L)
     }
 
-    /**
-     * v3.1.1 双球分离：创建独立的建档相机球（与运行球并存、互不引用）。
-     * 点球只调 [onCapture]（抓当前整页帧），不展开面板、不触发任何启停；
-     * 悬浮窗权限缺失时 toast + 静默降级，绝不抛异常。
-     */
-    fun showCameraBall(onCapture: (() -> Unit)?) {
-        if (cameraBall != null) return
-        if (!Settings.canDrawOverlays(this)) {
-            RunLog.e("Runner", "悬浮窗权限缺失，无法创建相机球")
-            toast("缺少悬浮窗权限，无法使用相机球抓帧")
-            return
-        }
-        // v3.1.2 建档期单球化：先临时隐藏运行球与面板，屏幕上只保留相机球。
-        // 这样既消除「双球并存」的视觉混乱，也避免两个球互相遮挡目标界面。
-        ballHiddenForCapture = ball != null
-        if (ballHiddenForCapture) {
-            hidePanel()
-            ball?.visibility = View.GONE
-        }
-        val v = dev.nymph.auto.ui.CameraBall(this)
-        v.onCapture = onCapture
-        // 默认位置：屏幕右侧中部（建档期唯一悬浮控件，不再与运行球错开）。
-        val baseX = screenW - dp(64)
-        val baseY = screenH / 2 - dp(24)
-        val p = WindowManager.LayoutParams().apply {
-            type = overlayType()
-            format = PixelFormat.TRANSLUCENT
-            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            // v3.1.2：球从 52dp 缩到 46dp，降低对目标界面的遮挡。
-            width = dp(46)
-            height = dp(46)
-            gravity = Gravity.TOP or Gravity.START
-            val (cx, cy) = OverlayBounds.clamp(
-                baseX, baseY, dp(46), dp(46),
-                OverlayBounds.Size(screenW, screenH),
-            )
-            x = cx
-            y = cy
-        }
-        attachCameraBallTouch(v, p)
-        runCatching { wm.addView(v, p) }.onFailure {
-            RunLog.e("Runner", "相机球添加失败：${it.javaClass.simpleName}: ${it.message}")
-            toast("相机球创建失败")
-            return
-        }
-        cameraBall = v
-        cameraParams = p
-        RunLog.i("Runner", "相机球已显示：点击抓整页帧")
-    }
-
-    /** v3.1.1：退出建档态立即移除相机球并清空回调；v3.1.2：恢复此前临时隐藏的运行球。 */
-    fun hideCameraBall() {
-        cameraBall?.let { v ->
-            v.onCapture = null
-            runCatching { wm.removeView(v) }
-        }
-        cameraBall = null
-        cameraParams = null
-        if (ballHiddenForCapture) {
-            ball?.visibility = View.VISIBLE
-            ballHiddenForCapture = false
-        }
-    }
-
-    /** 相机球触摸：拖动收敛边界；点击（未移动）只抓帧，无长按/启停语义。 */
-    private fun attachCameraBallTouch(v: dev.nymph.auto.ui.CameraBall, p: WindowManager.LayoutParams) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var offX = 0f
-        var offY = 0f
-        var moved = false
-        v.setOnTouchListener { _, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = e.rawX
-                    downRawY = e.rawY
-                    offX = p.x - e.rawX
-                    offY = p.y - e.rawY
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (abs(e.rawX - downRawX) > dp(8) || abs(e.rawY - downRawY) > dp(8)) {
-                        moved = true
-                    }
-                    if (moved) {
-                        val (cx, cy) = OverlayBounds.clamp(
-                            (e.rawX + offX).toInt(), (e.rawY + offY).toInt(),
-                            p.width, p.height, OverlayBounds.Size(screenW, screenH),
-                        )
-                        p.x = cx
-                        p.y = cy
-                        runCatching { wm.updateViewLayout(v, p) }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) v.onCapture?.invoke()
-                    true
-                }
-                MotionEvent.ACTION_CANCEL -> true
-                else -> false
-            }
-        }
-    }
+    // v3.3.1（#1/#5）：showCameraBall / hideCameraBall / attachCameraBallTouch 随建档相机球删除。
 
     private fun attachBallTouch(v: FloatBall, p: WindowManager.LayoutParams) {
         var downRawX = 0f
@@ -1378,7 +1229,6 @@ class RunnerService : Service() {
         panel?.let { runCatching { wm.removeView(it) } }
         panel = null
         panelParams = null
-        hideCameraBall()
         ball?.let { v ->
             runCatching { wm.removeView(v) }
             ball = null

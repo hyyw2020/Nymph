@@ -232,7 +232,7 @@ fun ScriptCard(
     item: ScriptUi,
     onRun: () -> Unit,
     onEdit: () -> Unit,
-    onFloatEdit: () -> Unit = {},
+    // v3.3.1（#5）：onFloatEdit 参数随悬浮编辑功能整体删除。
     onHistory: () -> Unit = {},
     onShare: () -> Unit,
     onDelete: () -> Unit,
@@ -279,12 +279,8 @@ fun ScriptCard(
                             leadingIcon = { Icon(Icons.Filled.Edit, null) },
                             onClick = { menu = false; onEdit() },
                         )
-                        // v2.8.0：系统级悬浮编辑器，可脱离本 APP 在其他 APK 界面上编辑
-                        DropdownMenuItem(
-                            text = { Text("悬浮编辑（可浮在其他 APP 上）") },
-                            leadingIcon = { Icon(Icons.Filled.Edit, null) },
-                            onClick = { menu = false; onFloatEdit() },
-                        )
+                        // v3.3.1（#5）：悬浮编辑入口随 FloatingEditorService 一并删除，
+                        // 场景编辑能力由场景工作台（页面内抓帧）承接。
                         DropdownMenuItem(
                             text = { Text("历史版本 / 回滚") },
                             leadingIcon = { Icon(Icons.Filled.Info, null) },

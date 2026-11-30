@@ -120,8 +120,11 @@ class V322StructGateTest {
 
     @Test
     fun `实时校验复用单飞截图通道不新增takeScreenshot调用点`() {
-        val text = source("ui/compose/SceneCanvasEditorDialog.kt")
-        assertTrue("实时校验必须走 screenshotBitmap 单飞通道", text.contains("svc.screenshotBitmap()"))
-        assertFalse("编辑器不得直接调 takeScreenshot", text.contains("takeScreenshot("))
+        // v3.3.1：工作台迁入 sceneworkbench 模块，取屏统一走 SceneCaptureManager。
+        val mgr = source("ui/sceneworkbench/SceneCaptureManager.kt")
+        val vm = source("ui/sceneworkbench/SceneWorkbenchViewModel.kt")
+        assertTrue("实时校验必须走 screenshotBitmap 单飞通道",
+            mgr.contains("screenshotBitmap()") && vm.contains("screenshotBitmap()"))
+        assertFalse("编辑器不得直接调 takeScreenshot", mgr.contains("takeScreenshot(") || vm.contains("takeScreenshot("))
     }
 }
