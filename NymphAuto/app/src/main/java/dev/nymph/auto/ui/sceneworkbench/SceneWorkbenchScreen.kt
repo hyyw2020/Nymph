@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,6 +87,7 @@ import kotlin.math.abs
 fun SceneWorkbenchScreen(
     viewModel: SceneWorkbenchViewModel,
     onClose: () -> Unit,
+    onToggleCaptureBall: () -> Unit = {},
 ) {
     val state by viewModel.state.collectAsState()
     val bgBitmap by viewModel.bgBitmap.collectAsState()
@@ -103,7 +106,11 @@ fun SceneWorkbenchScreen(
                 }
             },
             actions = {
-                // #1：抓帧按钮页面内常驻，横竖屏均可见可操作；状态文字明示抓帧中。
+                // 抓帧球开关：APK 外抓帧唯一入口（浮在目标应用之上），缺权限会引导授权。
+                TextButton(onClick = onToggleCaptureBall) {
+                    Text("抓帧球")
+                }
+                // 页面内抓帧：工作台前台时抓当前画面（抓帧球不便时的备用通道）。
                 Button(
                     onClick = { viewModel.grabFrame() },
                     enabled = !state.grabbing,
@@ -126,28 +133,26 @@ fun SceneWorkbenchScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                "抓一张当前画面作底图，然后在图上拾取点击坐标、框住要识别的元素。画面会自动保存，可随时回来继续编辑。",
+                "按 ①→②→③ 顺序建档：先抓一张画面作底图，再拾取点击坐标、框住要识别的元素。画面会自动保存。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
             )
 
-            // 同屏三态切换：拾取坐标 / 框特征 / 整图校验
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(selected = state.tab == 0, onClick = { viewModel.setTab(0) }, label = { Text("拾取坐标") })
-                FilterChip(selected = state.tab == 1, onClick = { viewModel.setTab(1) }, label = { Text("框特征") })
-                FilterChip(selected = state.tab == 2, onClick = { viewModel.setTab(2) }, label = { Text("整图校验") })
-            }
+            // 有向步骤条（v3.4.0 引导）：替代原先三个并列 chip，把「先抓画面 → 再标点 → 再框特征
+            // → 可选整图门」的依赖关系直接做进结构，未满足前置条件的步骤禁用并说明原因。
+            WorkbenchStepBar(state = state, viewModel = viewModel)
 
+            // 当前步骤的主动作按钮（引导语即入口，减少「找不到按钮」）。
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (state.tab == 1) {
-                    TextButton(onClick = { viewModel.addFeature() }, enabled = state.canvas.hasBackground()) {
-                        Text("+ 加特征框")
-                    }
-                }
-                if (state.tab == 0) {
-                    TextButton(onClick = { viewModel.addPoint() }, enabled = state.canvas.hasBackground()) {
-                        Text("+ 拾取坐标")
-                    }
+                when (state.tab) {
+                    0 -> TextButton(
+                        onClick = { viewModel.addPoint() },
+                        enabled = state.canvas.hasBackground(),
+                    ) { Text("+ 拾取坐标") }
+                    1 -> TextButton(
+                        onClick = { viewModel.addFeature() },
+                        enabled = state.canvas.hasBackground(),
+                    ) { Text("+ 加特征框") }
                 }
             }
 
@@ -179,20 +184,14 @@ fun SceneWorkbenchScreen(
                         }
                     },
                 )
+                CanvasLegend()
             } else {
-                // #3：无底图 → 纯占位提示，零 marker 零拖拽热区零兼容落点圆环。
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(180.dp)
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        if (state.grabbing) "抓取中…" else "尚无画布，点顶部「抓取当前画面」",
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
+                // 空态动作卡：引导语本身就是入口（可直接点）。
+                EmptyCanvasCard(
+                    grabbing = state.grabbing,
+                    onGrab = { viewModel.grabFrame() },
+                    onShowBall = onToggleCaptureBall,
+                )
             }
 
             // ── 框特征态（tab==1）
@@ -210,7 +209,16 @@ fun SceneWorkbenchScreen(
                 GlobalVerifyPanel(state, viewModel)
             }
 
-            if (state.message.isNotBlank()) {
+            // 抓帧失败结构化提示：给出真实原因与恢复动作，而不是一句「场景失效」。
+            if (state.captureFailKind != null) {
+                CaptureFailureCard(
+                    kind = state.captureFailKind!!,
+                    code = state.captureFailCode,
+                    message = state.message,
+                    onRetry = { viewModel.grabFrame() },
+                    onShowBall = onToggleCaptureBall,
+                )
+            } else if (state.message.isNotBlank()) {
                 Text(state.message, style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface)
             }
@@ -218,8 +226,8 @@ fun SceneWorkbenchScreen(
             // 保存门槛提示：明确告知还差什么。
             if (!state.canSave && state.canvas.hasBackground()) {
                 val missing = buildList {
-                    if (state.canvas.points.isEmpty()) add("拾取至少一个点击坐标")
-                    if (state.canvas.features.isEmpty()) add("框选至少一个识别特征")
+                    if (state.canvas.points.isEmpty()) add("② 拾取至少一个点击坐标")
+                    if (state.canvas.features.isEmpty()) add("③ 框选至少一个识别特征")
                 }
                 if (missing.isNotEmpty()) {
                     Text(
@@ -232,6 +240,8 @@ fun SceneWorkbenchScreen(
         }
 
         // 底部保存条：整图门配置一并写回 Script（经 WorkbenchSaver 唯一写入口）。
+        // v3.4.0 语义修正：本项目采用「返回即自动保存」防丢数据，故左键不再叫「取消」
+        // （它实际会保存，名实不符），改名为「完成」——保存并返回；「保存」留在本页继续编辑。
         Row(
             Modifier
                 .fillMaxWidth()
@@ -241,11 +251,193 @@ fun SceneWorkbenchScreen(
             TextButton(onClick = {
                 viewModel.persist(auto = true)
                 onClose()
-            }) { Text("取消") }
+            }) { Text("完成") }
             Button(
                 enabled = state.canSave,
                 onClick = { viewModel.persist(auto = false) },
             ) { Text("保存") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 有向步骤条（v3.4.0 引导）：① 抓画面 → ② 拾取坐标 → ③ 框特征 → ④ 整图校验（可选）
+// 依赖关系做进结构：未满足前置条件的步骤禁用并说明，用户不再「找不到下一步」。
+// ---------------------------------------------------------------------------
+@Composable
+private fun WorkbenchStepBar(
+    state: SceneWorkbenchUiState,
+    viewModel: SceneWorkbenchViewModel,
+) {
+    val hasBg = state.canvas.hasBackground()
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        StepChip(
+            ordinal = "①", label = "抓画面",
+            done = hasBg, enabled = true, selected = false,
+            onClick = { viewModel.grabFrame() },
+        )
+        StepChip(
+            ordinal = "②", label = "拾取坐标",
+            done = state.canvas.points.isNotEmpty(), enabled = hasBg, selected = state.tab == 0,
+            onClick = { viewModel.setTab(0) },
+        )
+        StepChip(
+            ordinal = "③", label = "框特征",
+            done = state.canvas.features.isNotEmpty(), enabled = hasBg, selected = state.tab == 1,
+            onClick = { viewModel.setTab(1) },
+        )
+        StepChip(
+            ordinal = "④", label = "整图校验·可选",
+            done = state.globalMethod != GlobalVerifyMethod.OFF, enabled = hasBg, selected = state.tab == 2,
+            onClick = { viewModel.setTab(2) },
+        )
+    }
+}
+
+@Composable
+private fun StepChip(
+    ordinal: String,
+    label: String,
+    done: Boolean,
+    enabled: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val status = sceneStatusColors()
+    val borderColor = when {
+        selected -> MaterialTheme.colorScheme.primary
+        done -> status.success
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+    val bg = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+    else MaterialTheme.colorScheme.surfaceContainerLow
+    val alpha = if (enabled) 1f else 0.38f
+    Row(
+        Modifier
+            .background(bg, RoundedCornerShape(50))
+            .border(1.5.dp, borderColor.copy(alpha = alpha), RoundedCornerShape(50))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            if (done) "$ordinal✓" else ordinal,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (done) status.success.copy(alpha = alpha)
+            else MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
+        )
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 画布图例（v3.4.0）：消除「意义不明的图标」——编号/框/校验状态都有文字解释。
+// ---------------------------------------------------------------------------
+@Composable
+private fun CanvasLegend() {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        LegendItem("①", "点击落点")
+        LegendItem("▭", "识别特征")
+        LegendItem("✓/✕", "预览校验")
+        LegendItem("⏳", "重算中")
+    }
+}
+
+@Composable
+private fun LegendItem(symbol: String, text: String) {
+    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(symbol, style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(text, style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 空态动作卡（v3.4.0）：引导语本身即入口，并显式区分「抓本机」与「抓别的应用」。
+// ---------------------------------------------------------------------------
+@Composable
+private fun EmptyCanvasCard(
+    grabbing: Boolean,
+    onGrab: () -> Unit,
+    onShowBall: () -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(12.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("① 先抓一张画面作为底图", fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface)
+        Text(
+            "• 抓本应用当前界面：点下方「抓取当前画面」。\n" +
+                "• 抓其他应用的界面：点右上角「抓帧球」，切到目标界面后点悬浮球抓帧，返回这里自动应用。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onGrab, enabled = !grabbing) {
+                Text(if (grabbing) "抓取中…" else "抓取当前画面")
+            }
+            TextButton(onClick = onShowBall) { Text("显示抓帧球") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 抓帧失败卡（v3.4.0）：真实原因 + 恢复动作，替代「场景永远失效」的静默体验。
+// ---------------------------------------------------------------------------
+@Composable
+private fun CaptureFailureCard(
+    kind: SceneCaptureManager.FailKind,
+    code: Int,
+    message: String,
+    onRetry: () -> Unit,
+    onShowBall: () -> Unit,
+) {
+    val status = sceneStatusColors()
+    val title = when (kind) {
+        SceneCaptureManager.FailKind.NO_SERVICE -> "无障碍服务未连接"
+        SceneCaptureManager.FailKind.SECURE_WINDOW -> "当前页面禁止截图"
+        SceneCaptureManager.FailKind.TIMEOUT -> "截图超时"
+        SceneCaptureManager.FailKind.BUSY -> "截图通道忙"
+        SceneCaptureManager.FailKind.UNSUPPORTED -> "系统不支持无障碍截图"
+        SceneCaptureManager.FailKind.ENCODE_FAILED -> "底图编码失败"
+        SceneCaptureManager.FailKind.UNKNOWN -> "抓帧失败"
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(status.error.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+            .border(1.dp, status.error.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("✕ $title（错误码 $code）", fontWeight = FontWeight.Bold, color = status.error)
+        if (message.isNotBlank()) {
+            Text(message, style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onRetry) { Text("重试抓帧") }
+            if (kind == SceneCaptureManager.FailKind.SECURE_WINDOW ||
+                kind == SceneCaptureManager.FailKind.NO_SERVICE
+            ) {
+                TextButton(onClick = onShowBall) { Text("用抓帧球抓其他界面") }
+            }
         }
     }
 }
@@ -373,46 +565,6 @@ private fun WorkbenchCanvasBoard(
                         color = MaterialTheme.colorScheme.onSurface,
                         style = MaterialTheme.typography.labelSmall,
                     )
-                }
-            }
-        }
-        // 旧画布脚本（有底图、无 points）显示带编号「旧」的兼容落点，idx=-1 走宿主兼容分支；
-        // 拖动即写 pointX/pointY（编译层老画布单 TAP 路径，行为与旧版一致）。
-        if (canvas.points.isEmpty()) {
-            val px = (canvas.pointX / 100.0 * boxW).toInt()
-            val py = (canvas.pointY / 100.0 * boxH).toInt()
-            Box(
-                Modifier
-                    .offset { IntOffset(px - hitHalfPx, py - hitHalfPx) }
-                    .size(44.dp)
-                    .pointerInput(Unit) {
-                        var startX = canvas.pointX
-                        var startY = canvas.pointY
-                        var accDx = 0f
-                        var accDy = 0f
-                        detectDragGestures(
-                            onDragStart = { accDx = 0f; accDy = 0f },
-                        ) { change, dragAmount ->
-                            change.consume()
-                            accDx += dragAmount.x
-                            accDy += dragAmount.y
-                            onPointMove(
-                                -1,
-                                (startX + accDx / boxW * 100.0).coerceIn(0.0, 100.0),
-                                (startY + accDy / boxH * 100.0).coerceIn(0.0, 100.0),
-                            )
-                        }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    Modifier
-                        .size(24.dp)
-                        .border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(50)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("旧", color = MaterialTheme.colorScheme.onSurface,
-                        style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
@@ -815,6 +967,12 @@ private fun GlobalVerifyPanel(
         "以当前画布作参照，画面不一致时不会动作。仅在相同界面、相同方向下有效。",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurface,
+    )
+    // v3.4.0：一票否决语义前置警示——开了整图门后，只要整图不达标，所有点位都不会触发。
+    Text(
+        "⚠ 开启后为「一票否决」：整图不达标时，下面所有点位都不会触发。仅在与拾取时完全相同的界面使用。",
+        style = MaterialTheme.typography.bodyMedium,
+        color = status.warning,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         FilterChip(

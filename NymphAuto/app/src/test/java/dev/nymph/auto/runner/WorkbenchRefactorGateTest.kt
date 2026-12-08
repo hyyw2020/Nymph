@@ -78,13 +78,13 @@ class WorkbenchRefactorGateTest {
         assertFalse("App 不得再有 floatEdit 调用", app.contains("::floatEdit"))
     }
 
-    // ── #1：抓帧为页面内顶栏常驻按钮 + SceneCaptureManager 业务模块 ──
+    // ── #1：抓帧双通道（页面内按钮 + 悬浮抓帧球），可在 APK 外截图 ──
     @Test
-    fun `抓帧走页面内常驻按钮与无障碍链_不依赖悬浮窗`() {
+    fun `抓帧双通道_页面内按钮与悬浮抓帧球并存`() {
         val screen = codeOnly(read("ui/sceneworkbench/SceneWorkbenchScreen.kt"))
         assertTrue("顶栏常驻抓帧按钮", screen.contains("抓取当前画面"))
         assertTrue("抓帧经 SceneCaptureManager 单一出口", screen.contains("viewModel.grabFrame()"))
-        assertFalse("工作台不得依赖悬浮窗权限", screen.contains("canDrawOverlays"))
+        assertTrue("顶栏提供抓帧球开关", screen.contains("onToggleCaptureBall"))
 
         val mgr = codeOnly(read("ui/sceneworkbench/SceneCaptureManager.kt"))
         assertTrue("取屏走无障碍链", mgr.contains("AutoClickService.live()") && mgr.contains("screenshotBitmap()"))
@@ -93,20 +93,30 @@ class WorkbenchRefactorGateTest {
         assertFalse("不得接 HudCaptureService", mgr.contains("HudCaptureService"))
         assertTrue("连续抓帧去重", mgr.contains("isDuplicateFrame"))
         assertTrue("失败文案附可执行指引", mgr.contains("请在系统设置"))
+        assertTrue("后台抓帧暂存", mgr.contains("consumePending"))
+
+        // 悬浮抓帧球：独立于编辑面板、可浮在目标应用上抓帧。
+        assertTrue("抓帧球视图存在", exists("ui/sceneworkbench/CaptureBallView.kt"))
+        val host = codeOnly(read("ui/sceneworkbench/CaptureBallHost.kt"))
+        assertTrue("抓帧球挂 TYPE_APPLICATION_OVERLAY", host.contains("TYPE_APPLICATION_OVERLAY"))
+        assertTrue("缺权限返回原因而非崩溃", host.contains("canOverlay"))
+        assertTrue("横竖屏重排回屏内", host.contains("onConfigurationChanged"))
 
         val activity = codeOnly(read("ui/sceneworkbench/SceneWorkbenchActivity.kt"))
         assertTrue("生命周期绑定抓帧回调（onStart）", activity.contains("bindCaptureCallbacks"))
+        assertTrue("前台消费后台抓到的帧", activity.contains("consumePending"))
         assertTrue("页面销毁释放抓帧状态", activity.contains("SceneCaptureManager.release()"))
+        assertTrue("销毁时移除抓帧球", activity.contains("captureBall.hide()"))
     }
 
-    // ── #3：空态零 marker；旧脚本兼容点带编号 ──
+    // ── #3：空态零 marker；编号仅在拾取坐标后出现，无「旧」字兼容圈 ──
     @Test
-    fun `空态零marker_旧脚本兼容点带编号且无未编号圆点`() {
+    fun `空态零marker_无旧字圈_编号仅在拾取后出现`() {
         val screen = codeOnly(read("ui/sceneworkbench/SceneWorkbenchScreen.kt"))
-        assertTrue("无底图时显示占位而非 marker", screen.contains("尚无画布"))
-        assertTrue("旧脚本单落点以「旧」编号呈现", screen.contains("\"旧\""))
-        // 兼容点走 idx=-1 宿主分支（与旧版一致的编译路径）。
-        assertTrue("兼容点走 idx=-1 分支", screen.contains("viewModel.updateLegacyPoint"))
+        assertTrue("无底图时显示动作卡而非 marker", screen.contains("EmptyCanvasCard"))
+        assertFalse("不得再渲染「旧」字兼容圈", screen.contains("\"旧\""))
+        assertTrue("编号落点在 points 循环内渲染", screen.contains("canvas.points.forEachIndexed"))
+        assertTrue("编号用 circledOrdinal", screen.contains("circledOrdinal"))
     }
 
     // ── #4/#6：clickZone 与方向绑定 UI 删除 ──

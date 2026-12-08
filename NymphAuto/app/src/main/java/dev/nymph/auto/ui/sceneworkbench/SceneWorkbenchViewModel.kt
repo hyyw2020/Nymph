@@ -54,6 +54,9 @@ data class SceneWorkbenchUiState(
     val selectedPoint: Int = -1,
     val message: String = "",
     val grabbing: Boolean = false,
+    /** 抓帧失败分类（null=无失败）；UI 据此给恢复动作而非笼统文案。 */
+    val captureFailKind: SceneCaptureManager.FailKind? = null,
+    val captureFailCode: Int = 0,
     val globalMethod: GlobalVerifyMethod = GlobalVerifyMethod.OFF,
     val globalSimilarity: Int = Script.DEFAULT_GLOBAL_VERIFY_SIMILARITY,
     /** 实时（预览）校验：周期抓帧 NCC 评分。 */
@@ -132,14 +135,25 @@ class SceneWorkbenchViewModel : ViewModel() {
         unregisterCapture?.invoke()
         unregisterCapture = SceneCaptureManager.addResultCallback { result ->
             if (result == null) {
+                // 失败结构化归因：按 FailKind 决定 UI 恢复动作，而不是笼统文案。
                 _state.value = _state.value.copy(
                     grabbing = false,
                     message = SceneCaptureManager.lastMessage,
+                    captureFailKind = SceneCaptureManager.lastFailure?.kind,
+                    captureFailCode = SceneCaptureManager.lastFailure?.code ?: 0,
                 )
                 return@addResultCallback
             }
             onFrameCaptured(result)
         }
+    }
+
+    /**
+     * 应用后台（悬浮球）抓到的帧：工作台 onStart 消费 [SceneCaptureManager.consumePending]
+     * 后调用。与页面内按钮路径共用同一落盘逻辑，保证两条抓帧通道行为一致。
+     */
+    fun applyCapturedFrame(result: SceneCaptureManager.CaptureResult) {
+        onFrameCaptured(result)
     }
 
     fun unbindCaptureCallbacks() {
@@ -149,7 +163,7 @@ class SceneWorkbenchViewModel : ViewModel() {
 
     fun grabFrame() {
         if (_state.value.grabbing) return
-        _state.value = _state.value.copy(grabbing = true, message = "")
+        _state.value = _state.value.copy(grabbing = true, message = "", captureFailKind = null, captureFailCode = 0)
         SceneCaptureManager.capture()
     }
 
@@ -191,6 +205,8 @@ class SceneWorkbenchViewModel : ViewModel() {
             selectedFeature = -1,
             selectedPoint = -1,
             grabbing = false,
+            captureFailKind = null,
+            captureFailCode = 0,
             message = "已抓取原画质画布 ${bmp.width}×${bmp.height}px，已自动保存，可继续标注。",
         )
         _bgBitmap.value = bmp

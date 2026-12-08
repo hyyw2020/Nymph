@@ -13,8 +13,8 @@
 # 安全约束：
 #   1. keystore 与私钥不随源码包分发，由发布者在安全环境自行提供；
 #      本脚本不含任何口令，SENSITIVE_NAMES 亦排除 sign_ 前缀文件。
-#   2. 产出包使用独立新证书，证书指纹与历史 361722d6… 不同；
-#      该包不可覆盖安装旧版，用户须卸载重装，不得冒称同钥。
+#   2. 产出包使用项目自有 release 证书（SHA-256 490e4daf…caad34），与
+#      v3.3.0 / v3.3.1 同钥，可直接覆盖升级；不得冒称与历史 361722d6… 同钥。
 #   3. 签名后不再 zipalign（会破坏签名）；对齐在签名前执行。
 set -euo pipefail
 
@@ -43,4 +43,4 @@ mv "$TMP/aligned2.apk" "$TMP/aligned.apk"
 echo "发布包：$OUT"
 "$BT/apksigner" verify --verbose --print-certs "$OUT" \
   | grep -iE "Verifies|v2 scheme|v3 scheme|SHA-256 digest" || true
-echo "注意：证书指纹与历史包不同，不可覆盖安装，须卸载重装。"
+echo "注意：本包与 v3.3.0/v3.3.1 同钥（490e4daf…caad34），可直接覆盖升级。"

@@ -37,6 +37,15 @@ interface ScreenSource {
 
     /** 最近一次成功抓取的时间戳（elapsedRealtime），用于 500ms 缓存复用。 */
     fun lastGrabAt(): Long
+
+    /**
+     * 最近一次 [grab] 返回 null 的精确原因（v3.4.0）。
+     *
+     * 用于把运行期「场景永远失效」从笼统的「截帧或模板解码失败」拆成可定位的真实原因
+     * （熔断冷却 / 单飞丢帧 / FLAG_SECURE / 超时 / 系统不支持）。默认空串 = 无失败。
+     */
+    val lastGrabFailure: String
+        get() = ""
 }
 
 /**
@@ -76,10 +85,16 @@ class AccessibilityScreenshotSource(
 
     override fun lastGrabAt(): Long = lastAt
 
+    /** v3.4.0：最近一次 grab 返回 null 的精确原因（运行期归因用）。 */
+    @Volatile
+    override var lastGrabFailure: String = ""
+        private set
+
     override suspend fun grab(): Bitmap? {
         if (failStreak >= MAX_FAILS) {
             val now = android.os.SystemClock.elapsedRealtime()
             if (now < circuitOpenUntil) {
+                lastGrabFailure = "截图通道熔断冷却中（连续失败 $failStreak 次，约 3s 后自动重试）"
                 if (!circuitLogged) {
                     circuitLogged = true
                     dev.nymph.auto.core.log.RunLog.w(
@@ -98,12 +113,19 @@ class AccessibilityScreenshotSource(
         // 若计入 failStreak，16ms 帧同步下 3 次 BUSY 就会触发 3s 熔断，反而把通道
         // 锁得更死。这里直接返回 null（场景判定 fail-closed），不触碰熔断计数。
         if (service.lastScreenshotError == AutoClickService.SHOT_ERROR_BUSY) {
+            lastGrabFailure = "上一帧截图仍在途（单飞丢帧），本帧跳过"
             return null
         }
         if (bmp == null) {
             failStreak++
             lastFailureWasSecure =
                 service.lastScreenshotError == android.accessibilityservice.AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
+            lastGrabFailure = when {
+                lastFailureWasSecure -> "当前窗口禁止截图（FLAG_SECURE，如支付/隐私/银行页）"
+                service.lastScreenshotError == AutoClickService.SHOT_ERROR_TIMEOUT -> "截图请求超时（错误码 ${service.lastScreenshotError}）"
+                service.lastScreenshotError == AutoClickService.SHOT_ERROR_UNSUPPORTED -> "系统不支持无障碍截图（需 Android 11+）"
+                else -> "截图返回空帧（错误码 ${service.lastScreenshotError}）"
+            }
             if (lastFailureWasSecure) {
                 dev.nymph.auto.core.log.RunLog.w(
                     "Screen",
@@ -118,6 +140,7 @@ class AccessibilityScreenshotSource(
             failStreak = 0
             circuitLogged = false
             lastFailureWasSecure = false
+            lastGrabFailure = ""
             lastAt = android.os.SystemClock.elapsedRealtime()
         }
         return bmp
@@ -146,6 +169,15 @@ class VisionPipeline(
     /** 自家浮窗矩形提供者（由 RunnerService 装配）。空 = 不抑制。 */
     private val selfOverlayRects: () -> List<ImageMask.RectPct> = { emptyList() },
 ) {
+    /**
+     * 最近一次 [findTemplates] 因取帧失败而整批返回 null 的精确原因（v3.4.0）。
+     * 空串 = 取帧正常。用于把运行期「场景永远失效」归因到真实故障，而不是笼统的
+     * 「截帧或模板解码失败」。
+     */
+    @Volatile
+    var lastFrameFailure: String = ""
+        private set
+
     /**
      * 帧缓存（短 TTL）。
      *
@@ -328,7 +360,12 @@ class VisionPipeline(
     ): List<TemplateMatch?> {
         if (specs.isEmpty()) return emptyList()
         val bmp = (if (freshFrame) grabFreshFrame() else frame())
-            ?: return List<TemplateMatch?>(specs.size) { null }
+        if (bmp == null) {
+            lastFrameFailure = screenSource.lastGrabFailure.ifBlank { "截图返回空帧（原因未知）" }
+            RunLog.w("Vision", "取帧失败，本轮判为无效帧：$lastFrameFailure")
+            return List<TemplateMatch?>(specs.size) { null }
+        }
+        lastFrameFailure = ""
         return try {
             // 一次像素副本（screenImage 内已抑制自家浮窗）；N 个模板共享这一帧基础数据
             val base = screenImage(bmp)

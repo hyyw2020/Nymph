@@ -808,8 +808,12 @@ class ScriptRunner(
                     // v2.9.28：判定逐帧执行，界面文本按状态刷新间隔节流，不随帧率更新。
                     if (SceneFramePolicy.due(nowMs, lastWaitStatusAt, SceneFramePolicy.STATUS_MS)) {
                         lastWaitStatusAt = nowMs
+                        // v3.4.0：把取帧失败原因带到等待浮层——用户不再只看到「等待场景出现」
+                        // 却永远等不到（截图通道已熔断/被 FLAG_SECURE 挡住时也必须可见）。
+                        val fail = vision.lastFrameFailure
+                        val statusText = if (fail.isBlank()) "等待场景出现" else "截图异常：$fail"
                         onWaitStatus?.invoke(
-                            WaitStatus("等待场景出现", nowMs - scriptStartAt, 0L),
+                            WaitStatus(statusText, nowMs - scriptStartAt, 0L),
                         )
                     }
                     pulse("等待场景出现")
@@ -1139,7 +1143,7 @@ class ScriptRunner(
                 val thrVal = spec.minSimilar / 100.0
                 val thr = String.format(Locale.US, "%.2f", thrVal)
                 when {
-                    m == null -> " · 本轮无匹配结果（截帧或模板解码失败）"
+                    m == null -> " · 本轮无匹配（${vision.lastFrameFailure.ifBlank { "模板解码失败" }}）"
                     m.bestCxPx < 0 -> " · 阈值$thr · ROI 内无可评窗口（区域过小或全被抑制）"
                     else -> {
                         val covered = spec.maskRects.count { rc ->
