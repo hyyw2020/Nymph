@@ -39,6 +39,7 @@ import dev.nymph.auto.core.runner.SceneFramePolicy
 import dev.nymph.auto.core.runner.FailReason
 import dev.nymph.auto.core.runner.JitterSampler
 import dev.nymph.auto.core.runner.RunStats
+import dev.nymph.auto.core.runner.StepTiming
 import dev.nymph.auto.core.runner.WaitStatus
 import dev.nymph.auto.core.visual.VisualConfig
 import dev.nymph.auto.core.visual.VisualCue
@@ -217,6 +218,46 @@ class ScriptRunner(
 
     /** 等待浮层回调（裁定阶段 3.5）："正在等待'确认'按钮 3.2s / 15s"；null=清除。 */
     var onWaitStatus: ((WaitStatus?) -> Unit)? = null
+
+    // ---------------------------------------------------------------- v3.4.1 P3 四维打点
+    //
+    // 只取 SystemClock.elapsedRealtime() 差值，不在打点处写日志（避免打点开销污染
+    // 被测时序）；每步在 runAction 边界 emit 一次给本回调，由外层决定是否记录。
+    // 四维必须分开累计：wait=动作前、announce=预告阻塞、gesture=手势派发、gap=重复间隔。
+
+    /** 单步四维耗时出口；null = 未接线（零开销，仅在边界仍做简单累加）。 */
+    var onStepTiming: ((StepTiming) -> Unit)? = null
+
+    private var stepNo = 0
+    private var accWait = 0L
+    private var accAnnounce = 0L
+    private var accGesture = 0L
+    private var accGap = 0L
+
+    /** 进入一个新步骤：重置四维累加器。 */
+    private fun beginStep(step: Int) {
+        stepNo = step
+        accWait = 0L
+        accAnnounce = 0L
+        accGesture = 0L
+        accGap = 0L
+    }
+
+    /** 步骤边界 emit 一次。frameValid 取当前取帧状态，避免把截图冻结误判成慢。 */
+    private fun emitStep(type: String) {
+        val sink = onStepTiming ?: return
+        sink(
+            StepTiming(
+                step = stepNo,
+                type = type,
+                waitMs = accWait,
+                announceMs = accAnnounce,
+                gestureMs = accGesture,
+                gapMs = accGap,
+                frameValid = vision.lastFrameFailure.isBlank(),
+            ),
+        )
+    }
 
     /**
      * 动作失败且未配置 onActionFail 监听时是否暂停（对标自动精灵"失败即暂停"）。
@@ -402,6 +443,7 @@ class ScriptRunner(
                 // 纯 SWIPE 脚本整轮跑完仍报「命中 0、跳过 0、失败 0」，用户误以为
                 // 脚本没执行。executed 由主循环无条件自增，反映真实执行步数。
                 stats.executed++
+                beginStep(currentStep) // P3：进入新步骤，重置四维累加器
                 pulse(action.desc.ifBlank { action.type.name })
                 // 中止条件（对标自动精灵 break）：每个动作前检查，命中即刹停。
                 // 含 GOTO（否则纯跳转循环永远等不到检查点）。
@@ -410,6 +452,7 @@ class ScriptRunner(
                     ActionType.GOTO -> pc = labelIndex[action.label] ?: pc
                     else -> runAction(action, script)
                 }
+                emitStep(action.type.name) // P3：步骤边界统一 emit 一次
             }
         } catch (e: AbortHit) {
             // 中止条件命中（对标自动精灵 break）：预期内停止。
@@ -814,6 +857,12 @@ class ScriptRunner(
                         val statusText = if (fail.isBlank()) "等待场景出现" else "截图异常：$fail"
                         onWaitStatus?.invoke(
                             WaitStatus(statusText, nowMs - scriptStartAt, 0L),
+                        )
+                        // P3：场景等待轮次复用 STATUS_MS 节流 emit 一条打点，frameValid
+                        // 明确标记「截图冻结（false）」还是「正常等待（true）」——两者耗时
+                        // 特征一样，不打标会被四维对账误归因为调度间隙。
+                        onStepTiming?.invoke(
+                            StepTiming(step = -firedRounds - 1, type = "SCENE_WAIT", frameValid = vision.lastFrameFailure.isBlank()),
                         )
                     }
                     pulse("等待场景出现")
@@ -1240,9 +1289,47 @@ class ScriptRunner(
      */
     // ------------------------------------------------------------ v2.9.30 预告
 
-    /** 动作键：优先用描述，保证同一动作跨轮次可被识别为「已确认」。 */
-    private fun actionKey(action: Action): String =
-        if (action.desc.isNotEmpty()) "${action.type}#${action.desc}" else action.type.name
+    /**
+     * 动作意图键（v3.4.1 P0-b）：只含 [ActionType] + 稳定的**意图槽位**，
+     * 绝不含 desc 中的次数/坐标/文案。
+     *
+     * 旧实现 `"${type}#${desc}"` 把「连续翻页 ×6 / ×3 / ×2」当成三个不同动作，
+     * 每个首次出现都触发 FULL + 1.2s，是 7 步翻页多花 3.6s 的直接原因。次数
+     * （times）、坐标（x/y/x2/y2）、可读文案（desc）都是动作的表象，不是用户
+     * 意图；换个字段就会复发，因此这里按动作语义取稳定锚点：
+     *  - 识别类动作：以目标身份为意图（nodeId / text / aiLabel / 模板摘要），
+     *    同目标跨轮次视为同一意图；
+     *  - KEY：按键名；INPUT：不区分内容（内容由变量决定，属表象）；
+     *  - 坐标手势（TAP/SWIPE/...）：只有类型本身——「翻一次页」的意图不含幅度、
+     *    次数和具体坐标，同类翻页整个运行期共用一个键。
+     * 高风险键 [riskyActions] 也走此函数，须保持同一口径。
+     */
+    private fun actionKey(action: Action): String {
+        val slot = when (action.type) {
+            ActionType.CLICK_NODE -> "node:${action.nodeId.ifBlank { action.nodeText }}"
+            ActionType.CLICK_TEXT -> "text:${action.text}"
+            ActionType.CLICK_AI -> "ai:${action.aiLabel}"
+            ActionType.CLICK_IMAGE -> "img:${templateFingerprint(action.imageData)}"
+            ActionType.CLICK_COLOR -> "color:${action.color}"
+            ActionType.KEY -> "key:${action.keyName}"
+            else -> "" // 坐标手势 / INPUT / 控制类：意图即类型，不含表象
+        }
+        return if (slot.isEmpty()) action.type.name else "${action.type.name}#$slot"
+    }
+
+    /** 模板图稳定摘要（base64 串不直接入键，避免长串与编码差异干扰去重）。 */
+    private fun templateFingerprint(b64: String): String {
+        if (b64.isEmpty()) return ""
+        // 对 base64 内容取长度 + 分段采样哈希：同一模板稳定、不同模板可区分，
+        // 且不把整串 base64 塞进键里。
+        val len = b64.length
+        val sample = buildString {
+            append(b64.take(32))
+            if (len > 64) append(b64.substring(len / 2, len / 2 + 32))
+            if (len > 96) append(b64.takeLast(32))
+        }
+        return "$len-${sample.hashCode()}"
+    }
 
     /** 动作的可读描述；没有描述时不编造，退到类型对应的最小词。 */
     private fun actionLabel(action: Action): String {
@@ -1272,10 +1359,14 @@ class ScriptRunner(
         val sceneFirst = ruleIndex >= 0 && seenScenes.add(ruleIndex)
         val since = if (lastFullEndAt == 0L) Long.MAX_VALUE
         else android.os.SystemClock.elapsedRealtime() - lastFullEndAt
+        // v3.4.1 P0-a：确认窗口来自动作属性（高风险 2s / 其余 0），不再由
+        // firstRun / 未确认 / desc 推导。去重仍按用户意图键（actionKey）。
+        val highRisk = key in riskyActions
         val d = AnnouncePolicy.decide(
             AnnouncePolicy.Fact(
                 undoable = AnnouncePolicy.isUndoable(action.type),
-                highRisk = key in riskyActions,
+                highRisk = highRisk,
+                confirmWindowMs = AnnouncePolicy.confirmWindowMs(highRisk),
                 firstRun = firstRun,
                 sceneFirstSeen = sceneFirst,
                 confirmed = key in confirmedActions,
@@ -1299,11 +1390,13 @@ class ScriptRunner(
                 sink(d, d.announce)
                 // 刷新看门狗心跳：预告等待是预期内停顿，不是卡死。
                 pulse("预告等待")
-                val deadline = android.os.SystemClock.elapsedRealtime() + d.undoWindowMs
+                val announceStart = android.os.SystemClock.elapsedRealtime()
+                val deadline = announceStart + d.undoWindowMs
                 while (android.os.SystemClock.elapsedRealtime() < deadline && !undoRequested) {
                     delay(60L)
                 }
                 lastFullEndAt = android.os.SystemClock.elapsedRealtime()
+                accAnnounce += lastFullEndAt - announceStart // P3：预告阻塞单独计时
                 if (undoRequested) {
                     undoRequested = false
                     return false
@@ -1460,7 +1553,9 @@ class ScriptRunner(
             // Random.nextLong(负数) 抛 IllegalArgumentException 直接崩脚本。
             val randomBound = if (action.randomWaitMs == Long.MAX_VALUE) Long.MAX_VALUE else action.randomWaitMs + 1
             val base = action.waitMs + if (action.randomWaitMs > 0) Random.nextLong(randomBound) else 0L
+            val waitStart = android.os.SystemClock.elapsedRealtime()
             delay(if (jitterEnabled) jitter.intervalMs(base) else base)
+            accWait += android.os.SystemClock.elapsedRealtime() - waitStart // P3：动作前等待单独计时
         }
         var anyOk = false
         var n = 0
@@ -1484,7 +1579,9 @@ class ScriptRunner(
             if (ok) anyOk = true
             val gap = if (action.fastRepeatMode) 0L else action.gapMs
             if (gap > 0 && (times == 0 || n < times - 1)) {
+                val gapStart = android.os.SystemClock.elapsedRealtime()
                 delay(if (jitterEnabled) jitter.uniformDeltaMs(gap) else gap)
+                accGap += android.os.SystemClock.elapsedRealtime() - gapStart // P3：重复间隔单独计时（≠wait）
             }
             n++
         }
@@ -1762,7 +1859,9 @@ class ScriptRunner(
                 val pts = action.path.map { resolveXY(it.x, it.y, action.unit, f).let { (px, py) -> px + jx to py + jy } }
                 val raw = FloatArray(pts.size * 2) { i -> if (i % 2 == 0) pts[i / 2].first.toFloat() else pts[i / 2].second.toFloat() }
                 visualize(VisualKind.SWIPE, VisualGeometry.resample(raw, cfg.maxTrailPoints), action.durationMs)
+                val gestureStart = android.os.SystemClock.elapsedRealtime() // P3：回放手势同样计时
                 val ok = gesture.dispatch(gesture.planReplay(pts, action.durationMs))
+                accGesture += android.os.SystemClock.elapsedRealtime() - gestureStart
                 if (!ok) onAbnormal?.invoke("手势回放失败")
                 return ok
             }
@@ -2132,7 +2231,11 @@ class ScriptRunner(
      */
     private suspend fun dispatch(planned: GestureEngine.PlannedGesture, cue: Cue? = null): Boolean {
         if (cue != null) visualize(cue.kind, cue.points, cue.durationMs)
-        if (!gesture.dispatch(planned)) {
+        // P3：从提交到系统回调（含让路等待）单独计时。只取时间戳，不在打点处写日志。
+        val gestureStart = android.os.SystemClock.elapsedRealtime()
+        val ok = gesture.dispatch(planned)
+        accGesture += android.os.SystemClock.elapsedRealtime() - gestureStart
+        if (!ok) {
             onAbnormal?.invoke("手势执行失败，已中止")
             return false
         }

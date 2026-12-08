@@ -166,6 +166,13 @@ class RecordCompiler(private val options: RecordOptions = RecordOptions()) {
                 "列表滚动会复用视图节点，同一节点在不同位置的文字会变化，" +
                 "以节点文字为锚点的步骤在位置偏移时可能匹配到相邻项，请以图像或坐标复核"
         }
+        // v3.4.1 P2：被动无障碍录制拿不到手指真实位移（多数 ROM 的 scrollDelta=0），
+        // 翻页幅度是固定百分比的**重建值**，不是录制时的手上幅度。如实写进报告，
+        // 消解「回放不像我录的那次 / 不跟手」的误判——这是能力边界，不是执行 bug。
+        if (dedup.any { it.kind == RecordEventKind.SCROLL }) {
+            warnings += "翻页幅度与速度按固定 ${options.swipeSpanPct}% 屏高 / ${options.swipeDurationMs}ms 重建，" +
+                "与录制时的实际手上幅度无关（无障碍事件不提供手指位移）；若手感不符，请调整录制选项或在脚本中手改幅度"
+        }
 
         for ((index, e) in dedup.withIndex()) {
             val pkg = e.node?.packageName.orEmpty()

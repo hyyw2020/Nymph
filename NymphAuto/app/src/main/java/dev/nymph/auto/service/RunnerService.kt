@@ -644,6 +644,19 @@ class RunnerService : Service() {
                     RunLog.i("Runner", "预告[${d.level}] $msg（${d.reason}）")
                     toast(msg)
                 }
+                // v3.4.1 P3：四维耗时只在步骤边界记录一次（打点处不写日志，避免
+                // 打点开销污染被测时序）。frameValid=false 单独标注「截图冻结」，
+                // 防止把通道失败误判成「慢」而去调 wait/gap。
+                r.onStepTiming = { t ->
+                    if (t.accountedMs > 0L || !t.frameValid) {
+                        RunLog.i(
+                            "Timing",
+                            "步${t.step} ${t.type} wait=${t.waitMs} announce=${t.announceMs} " +
+                                "gesture=${t.gestureMs} gap=${t.gapMs} account=${t.accountedMs} " +
+                                "frameValid=${t.frameValid}",
+                        )
+                    }
+                }
                 r.onHalt = { rep -> postUi { onHalt(rep) } }
                 // v2.9.46：分配本次运行的会话身份。下面所有延迟收尾（finally / postUi /
                 // invokeOnCompletion）都捕获 myRunId，只有它仍是 current 时才提交字段与状态。

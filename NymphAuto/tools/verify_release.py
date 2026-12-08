@@ -226,7 +226,7 @@ WORKSPACE = os.path.dirname(ROOT)
 BT = "/opt/android-sdk/build-tools/36.0.0"
 APK = os.path.join(WORKSPACE, "NymphAuto-release.apk")  # 历史旧签名包（361722d6…），已作废，不再作为发布取证目标
 SIGNED_APK = os.path.join(WORKSPACE, "NymphAuto-release-signed.apk")  # 阶段2独立 keystore 签 v2/v3 的新发布包
-SRC_ZIP = os.path.join(WORKSPACE, "NymphAuto-source-v3.4.0.zip")
+SRC_ZIP = os.path.join(WORKSPACE, "NymphAuto-source-v3.4.1.zip")
 # ADR-076 / 阶段2 替换版 P0-1：默认取证目标指向本轮新签名 release 包。
 # dex/manifest/证书三者当场取自同一份 SIGNED_APK，消除「新 dex + 旧元数据」拼结论。
 # --artifact a11y：a11y unsigned 主包（收口用，无有效签名，release_eligible 恒 false）；
@@ -2518,8 +2518,8 @@ def main() -> int:
         and bool(data["signature"].get("v3"))
         and bool(data["dex"].get("zero_projection_ok"))
         and "FOREGROUND_SERVICE_MEDIA_PROJECTION" not in data["apk"].get("permission_list", [])
-        and data["apk"].get("versionName") == "3.4.0"
-        and data["apk"].get("versionCode") == 87
+        and data["apk"].get("versionName") == "3.4.1"
+        and data["apk"].get("versionCode") == 88
     )
     if a.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -2624,7 +2624,7 @@ def main() -> int:
         # ADR-068：截图取证链隔离门禁（新链零取屏 + 单一出口）属架构红线，两种模式都查。
         # 不检查：61 项取证链静态门禁、表述门禁、elf 对齐、全部 dex 符号。
         ok = (
-            apk["versionName"] == "3.4.0" and apk["versionCode"] == 87
+            apk["versionName"] == "3.4.1" and apk["versionCode"] == 88
             and base_ok
             and bool(g.get("v300_fast_path_wired"))
             and bool(g.get("v3000_screenshot_quarantined"))
@@ -2633,7 +2633,7 @@ def main() -> int:
     else:
         # full：发布硬门槛，逐字保留原有全部条件（仅版本号随版本更新）。
         ok = (
-            apk["versionName"] == "3.4.0" and apk["versionCode"] == 87
+            apk["versionName"] == "3.4.1" and apk["versionCode"] == 88
             and base_ok
             and data["drag"]["ok"]
             # v2.9.2 / ADR-008：新增 core 能力必须真的编进 release dex

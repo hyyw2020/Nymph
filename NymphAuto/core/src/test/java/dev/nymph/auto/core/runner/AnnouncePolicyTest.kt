@@ -8,19 +8,28 @@ import org.junit.Test
 private typealias Level = AnnouncePolicy.Level
 
 /**
- * 预告分级契约（v2.9.30）。
+ * 预告分级契约（v2.9.30；v3.4.1 P0 撤销窗口动作属性化）。
  *
- * 核心锁点：**已确认的重复循环必须零阻塞**。这条如果破了，自动点击器的吞吐
- * 会被撤销窗口吃掉一个数量级，而这是纯技术评审从没算过的账。
+ * 核心锁点（v3.4.1）：**非高风险动作一律零阻塞**，确认窗口是动作属性
+ * （高风险 2s / 其余 0），不再由 firstRun / 新场景 / 未确认 / desc 推导。
+ * 这条如果破了，7 步翻页脚本会因 ×6/×3/×2 各触发一次 FULL 而多花 3.6s。
  */
 class AnnouncePolicyTest {
 
+    private fun normal() = AnnouncePolicy.Fact(
+        confirmWindowMs = AnnouncePolicy.confirmWindowMs(false),
+    )
+
+    private fun risky(confirmed: Boolean = false, since: Long = Long.MAX_VALUE) = AnnouncePolicy.Fact(
+        highRisk = true,
+        confirmWindowMs = AnnouncePolicy.confirmWindowMs(true),
+        confirmed = confirmed,
+        sinceLastFullMs = since,
+    )
+
     @Test
-    fun `已确认循环零阻塞`() {
-        val d = AnnouncePolicy.decide(
-            AnnouncePolicy.Fact(confirmed = true, sceneFirstSeen = false),
-            "点击『开始』",
-        )
+    fun `非高风险动作一律FOLDED零阻塞`() {
+        val d = AnnouncePolicy.decide(normal(), "连续翻页 ×6")
         assertEquals(Level.FOLDED, d.level)
         assertEquals(0L, d.undoWindowMs)
         assertTrue(d.nextLabel.isNotBlank())
@@ -28,65 +37,64 @@ class AnnouncePolicyTest {
     }
 
     @Test
-    fun `首次运行的新场景给最长窗口`() {
-        val d = AnnouncePolicy.decide(
-            AnnouncePolicy.Fact(firstRun = true, sceneFirstSeen = true),
-            "点击『确定』",
-        )
-        assertEquals(Level.FULL, d.level)
-        assertEquals(AnnouncePolicy.UNDO_FIRST_MS, d.undoWindowMs)
-        assertTrue(d.announce.contains("首次运行"))
-    }
-
-    @Test
-    fun `新场景但不是首跑 用常规窗口`() {
-        val d = AnnouncePolicy.decide(
-            AnnouncePolicy.Fact(firstRun = false, sceneFirstSeen = true),
-            "点击『确定』",
-        )
-        assertEquals(Level.FULL, d.level)
-        assertEquals(AnnouncePolicy.UNDO_MS, d.undoWindowMs)
-    }
-
-    @Test
-    fun `未确认过的动作至少预告一次`() {
-        val d = AnnouncePolicy.decide(AnnouncePolicy.Fact(confirmed = false), "点击『购买』")
-        assertEquals(Level.FULL, d.level)
-        assertEquals(AnnouncePolicy.UNDO_MS, d.undoWindowMs)
-    }
-
-    @Test
-    fun `用户标记的高风险每次都打断 且不受合并限制`() {
+    fun `首跑与新场景不再触发FULL`() {
+        // v3.4.1：这两个字段退化为日志上下文，不再产生窗口。
         val d = AnnouncePolicy.decide(
             AnnouncePolicy.Fact(
-                highRisk = true,
-                confirmed = true,
-                sinceLastFullMs = 10L,
+                confirmWindowMs = 0L,
+                firstRun = true,
+                sceneFirstSeen = true,
+                confirmed = false,
+                sinceLastFullMs = Long.MAX_VALUE,
             ),
-            "点击『删除』",
+            "点击『确定』",
         )
+        assertEquals(Level.FOLDED, d.level)
+        assertEquals(0L, d.undoWindowMs)
+        assertEquals("", d.announce)
+    }
+
+    @Test
+    fun `未确认的非高风险动作也不阻塞`() {
+        val d = AnnouncePolicy.decide(normal().copy(confirmed = false), "点击『购买』")
+        assertEquals(Level.FOLDED, d.level)
+        assertEquals(0L, d.undoWindowMs)
+    }
+
+    @Test
+    fun `confirmWindowMs映射_非高风险0高风险2s`() {
+        assertEquals(0L, AnnouncePolicy.confirmWindowMs(false))
+        assertEquals(AnnouncePolicy.UNDO_RISK_MS, AnnouncePolicy.confirmWindowMs(true))
+    }
+
+    @Test
+    fun `高风险首次FULL给2s`() {
+        val d = AnnouncePolicy.decide(risky(confirmed = false), "点击『删除』")
+        assertEquals(Level.FULL, d.level)
+        assertEquals(AnnouncePolicy.UNDO_RISK_MS, d.undoWindowMs)
+        assertTrue(d.announce.contains("删除"))
+    }
+
+    @Test
+    fun `高风险按意图去重_已确认则降级FOLDED`() {
+        val d = AnnouncePolicy.decide(risky(confirmed = true, since = 10L), "点击『删除』")
+        assertEquals(Level.FOLDED, d.level)
+        assertEquals(0L, d.undoWindowMs)
+    }
+
+    @Test
+    fun `高风险首次不受合并窗口限制`() {
+        val d = AnnouncePolicy.decide(risky(confirmed = false, since = 10L).copy(sceneFirstSeen = true), "点击『删除』")
         assertEquals(Level.FULL, d.level)
         assertEquals(AnnouncePolicy.UNDO_RISK_MS, d.undoWindowMs)
     }
 
     @Test
-    fun `两次预告过密时后一次降级为常驻`() {
-        val d = AnnouncePolicy.decide(
-            AnnouncePolicy.Fact(confirmed = false, sinceLastFullMs = 200L),
-            "点击『继续』",
-        )
+    fun `高风险过密且非新场景时合并为常驻`() {
+        val d = AnnouncePolicy.decide(risky(confirmed = false, since = 200L), "点击『继续』")
         assertEquals(Level.FOLDED, d.level)
         assertEquals(0L, d.undoWindowMs)
         assertTrue(d.reason.contains("合并"))
-    }
-
-    @Test
-    fun `合并窗口不压制新场景`() {
-        val d = AnnouncePolicy.decide(
-            AnnouncePolicy.Fact(sceneFirstSeen = true, sinceLastFullMs = 100L),
-            "点击『继续』",
-        )
-        assertEquals(Level.FULL, d.level)
     }
 
     @Test
@@ -100,13 +108,13 @@ class AnnouncePolicyTest {
 
     @Test
     fun `空描述不编造文案`() {
-        val d = AnnouncePolicy.decide(AnnouncePolicy.Fact(), "")
-        assertEquals(Level.FULL, d.level)
+        val d = AnnouncePolicy.decide(normal(), "")
+        assertEquals(Level.FOLDED, d.level)
         assertEquals("下一步", d.nextLabel)
     }
 
     @Test
-    fun `窗口时长有上界 不会无限放大`() {
+    fun `窗口时长有上界_不会无限放大`() {
         val values = listOf(
             AnnouncePolicy.UNDO_MS,
             AnnouncePolicy.UNDO_FIRST_MS,
@@ -116,7 +124,7 @@ class AnnouncePolicyTest {
     }
 
     @Test
-    fun `blocks 与窗口一致`() {
+    fun `blocks与窗口一致`() {
         assertTrue(AnnouncePolicy.blocks(Level.FULL))
         assertTrue(!AnnouncePolicy.blocks(Level.FOLDED))
         assertTrue(!AnnouncePolicy.blocks(Level.NONE))

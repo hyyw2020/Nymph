@@ -43,4 +43,4 @@ mv "$TMP/aligned2.apk" "$TMP/aligned.apk"
 echo "发布包：$OUT"
 "$BT/apksigner" verify --verbose --print-certs "$OUT" \
   | grep -iE "Verifies|v2 scheme|v3 scheme|SHA-256 digest" || true
-echo "注意：本包与 v3.3.0/v3.3.1 同钥（490e4daf…caad34），可直接覆盖升级。"
+echo "注意：本包与 v3.3.0/v3.3.1/v3.4.0 同钥（490e4daf…caad34），可直接覆盖升级。"

@@ -2,7 +2,7 @@
 package dev.nymph.auto.core.runner
 
 /**
- * 预告分级策略（v2.9.30，core 纯 JVM 单一真源）。
+ * 预告分级策略（v2.9.30，core 纯 JVM 单一真源；v3.4.1 撤销窗口动作属性化）。
  *
  * ## 要解决的真矛盾
  *
@@ -16,22 +16,24 @@ package dev.nymph.auto.core.runner
  * 反悔的价值随「信息量」衰减：用户第一次看到某个动作时需要确认，看到第 20 次时
  * 只需要知道它还在按预案跑。据此分三级：
  *
- * - [Level.FULL]：逐动作预告 + 撤销窗口。用于**首次运行、新场景首次触发、
- *   用户显式标记的高风险动作、本次运行尚未确认过的动作**。这几类都是「用户
- *   还没有证据判断这是否符合预期」的时刻。
- * - [Level.FOLDED]：不阻塞，只在常驻位置更新「下一步」。用于**已确认的重复
- *   循环**。此时反悔权从「逐步撤销」降级为「全局撤销」（随时暂停 / 归还连接），
- *   代价从 1200ms/步 变成 0ms/步。
+ * - [Level.FULL]：逐动作预告 + 撤销窗口（阻塞）。**v3.4.1 起仅用于用户显式标记
+ *   的高风险动作**，且按用户意图去重——同一意图在本次运行期只确认一次。
+ * - [Level.FOLDED]：不阻塞，只在常驻位置更新「下一步」。用于**非高风险动作**
+ *   （撤销窗口默认关）与**已确认的高风险重复意图**。保留它作为可观测性出口：
+ *   用户仍能看到「下一步是什么」，只是不再被固定扣 1.2s。
  * - [Level.NONE]：连「下一步」都不必展示。用于没有落点的动作（等待、条件、
  *   全局动作），展示它只会制造噪音。
  *
- * ## 两个防叠加约束
+ * ## v3.4.1 的动作属性化（P0）
  *
- * 1. **合并窗口**（[COALESCE_MS]）：两次 FULL 之间不足该间隔时，后一次降级为
- *    FOLDED。理由是物理的——用户来不及看完两个相隔 300ms 的预告，第二个窗口
- *    只是纯延迟。这条约束让 FULL 的密度有上界，吞吐不会被预告吃掉。
- * 2. **高风险不受合并限制**：显式标记的高风险动作通常稀疏，且每次都值得打断。
- *    这类动作宁可慢，不可错。
+ * 撤销窗口不再是 `firstRun / sceneFirstSeen / confirmed / desc` 的推导产物，而是
+ * 动作自身的属性：调用方用 [confirmWindowMs] 把「高风险→2s、其余→0」映射成窗口，
+ * 本策略只消费该窗口并决定要不要阻塞。理由（真机 7 步翻页脚本实测）：
+ *  - 非高风险动作（翻页/点击这类可逆低损动作）的撤销收益，远小于「首次固定阻塞
+ *    1.2s」的吞吐代价；单步翻页本身就 2s，900ms 合并窗口必然拦不住。
+ *  - 旧实现里 `desc="连续翻页 ×6/×3/×2"` 被当成三个不同动作，各触发一次 FULL，
+ *    13.5s 中有 3.6s 是这种重复确认。动作属性化 + 意图去重后，非高风险 FULL = 0。
+ *  - FOLDED 预告与 [COALESCE_MS] 保留，回归面最小；高风险「宁可慢不可错」不变。
  *
  * 纯函数：不读时钟（间隔由调用方测量后传入），不持状态。
  */
@@ -39,7 +41,7 @@ object AnnouncePolicy {
 
     /** 预告级别。 */
     enum class Level {
-        /** 逐动作预告 + 撤销窗口（阻塞）。 */
+        /** 逐动作预告 + 撤销窗口（阻塞）。v3.4.1 起仅高风险动作。 */
         FULL,
 
         /** 常驻「下一步」，不阻塞。 */
@@ -49,17 +51,29 @@ object AnnouncePolicy {
         NONE,
     }
 
-    /** 常规撤销窗口。 */
+    /**
+     * 常规撤销窗口。v3.4.1 起 [decide] 不再据 firstRun/未确认产生此窗口；
+     * 常量保留仅为兼容外部引用与历史脚本语义说明。
+     */
     const val UNDO_MS = 1_200L
 
-    /** 首次运行 / 新场景的撤销窗口：信息量最大，给足反应时间。 */
+    /** 同上：首次运行窗口，v3.4.1 起不再自动生效。 */
     const val UNDO_FIRST_MS = 1_600L
 
-    /** 用户标记的高风险动作撤销窗口。 */
+    /** 用户标记的高风险动作撤销窗口；v3.4.1 起是唯一会阻塞的窗口。 */
     const val UNDO_RISK_MS = 2_000L
 
-    /** 两次 FULL 的最小间隔；更密的后一次降级为 FOLDED。 */
+    /** 两次 FULL 的最小间隔；更密的后一次降级为 FOLDED（高风险首次仍受保护）。 */
     const val COALESCE_MS = 900L
+
+    /**
+     * v3.4.1：动作属性 → 确认窗口的**单一映射点**。
+     *
+     * 高风险动作（用户显式标记，本应用不猜应用类别）留 [UNDO_RISK_MS]；
+     * 其余一律 0——撤销窗口默认关，但 FOLDED 常驻提示仍保留可观测性。
+     * 调用方按此映射填 [Fact.confirmWindowMs]，本策略不再自行从描述/首见推导。
+     */
+    fun confirmWindowMs(highRisk: Boolean): Long = if (highRisk) UNDO_RISK_MS else 0L
 
     /**
      * 判定输入。
@@ -68,15 +82,18 @@ object AnnouncePolicy {
      *   条件、全局动作、切应用为 false）。false 直接返回 [Level.NONE]。
      * @param highRisk 用户**显式**标记为高风险。本应用不猜应用类别、不做价值
      *   判断，这个值只能来自用户操作，默认 false。
-     * @param firstRun 本脚本首次运行（从未成功跑完过）。
-     * @param sceneFirstSeen 该场景在本次运行中首次触发。
-     * @param confirmed 该动作已在本次运行中成功执行过至少一次。
+     * @param confirmWindowMs 动作经 [confirmWindowMs] 映射出的确认窗口。0 =
+     *   非高风险，撤销窗口默认关（走 FOLDED，不阻塞）；>0 = 高风险待确认。
+     * @param firstRun 本脚本首次运行（v3.4.1 起仅作日志上下文，不再决定窗口）。
+     * @param sceneFirstSeen 该场景在本次运行中首次触发（仅用于 COALESCE 例外）。
+     * @param confirmed 该动作**按用户意图键**在本次运行中已成功执行过至少一次。
      * @param sinceLastFullMs 距上一次 FULL 预告结束的毫秒数；从未预告过传
      *   [Long.MAX_VALUE]。
      */
     data class Fact(
         val undoable: Boolean = true,
         val highRisk: Boolean = false,
+        val confirmWindowMs: Long = 0L,
         val firstRun: Boolean = false,
         val sceneFirstSeen: Boolean = false,
         val confirmed: Boolean = false,
@@ -109,24 +126,21 @@ object AnnouncePolicy {
         if (!fact.undoable) {
             return Decision(Level.NONE, 0L, "", "", "无落点动作，不预告")
         }
-        if (fact.highRisk) {
-            val msg = if (text.isEmpty()) "即将执行（已标记为需确认）" else "即将执行：$text"
-            return Decision(Level.FULL, UNDO_RISK_MS, shown, msg, "用户标记为高风险")
+        // v3.4.1 P0：撤销窗口是动作属性。非高风险默认 0 → FOLDED（可观测、零阻塞）。
+        // 这是「默认关」的落点：不再因首次/新场景/未确认而扣 1.2s。
+        if (fact.confirmWindowMs <= 0L) {
+            return Decision(Level.FOLDED, 0L, shown, "", "非高风险动作，撤销窗口默认关闭")
         }
-        // 合并窗口：刚预告过，再弹一次只是纯延迟。
+        // 高风险：按用户意图去重——同一意图已确认过则降级 FOLDED，不再重复阻塞。
+        if (fact.confirmed) {
+            return Decision(Level.FOLDED, 0L, shown, "", "高风险动作已按意图确认过")
+        }
+        // 合并窗口：刚预告过，再弹一次只是纯延迟。新场景首次不受合并限制。
         if (fact.sinceLastFullMs < COALESCE_MS && !fact.sceneFirstSeen) {
             return Decision(Level.FOLDED, 0L, shown, "", "距上次预告 ${fact.sinceLastFullMs}ms，合并为常驻提示")
         }
-        if (fact.firstRun && fact.sceneFirstSeen) {
-            return Decision(Level.FULL, UNDO_FIRST_MS, shown, "首次运行，即将执行：$text", "首次运行 + 新场景")
-        }
-        if (fact.sceneFirstSeen) {
-            return Decision(Level.FULL, UNDO_MS, shown, "新场景首次触发，即将执行：$text", "新场景首次触发")
-        }
-        if (!fact.confirmed) {
-            return Decision(Level.FULL, UNDO_MS, shown, "即将执行：$text", "本次运行尚未确认过该动作")
-        }
-        return Decision(Level.FOLDED, 0L, shown, "", "已确认的重复循环")
+        val msg = if (text.isEmpty()) "即将执行（已标记为需确认）" else "即将执行：$text"
+        return Decision(Level.FULL, fact.confirmWindowMs, shown, msg, "高风险动作首次确认")
     }
 
     /** 该级别是否需要阻塞。供调用方快速判定，避免误用 [Decision.undoWindowMs]。 */
